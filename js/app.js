@@ -1,7 +1,8 @@
 // Pharma Order Desk — UI. Hash routes: #/ · #/add · #/deals · #/deal/<id> · #/settings · #/help
-import { KINDS, KIND_ORDER, STAGES, TERMS, reconcileDeal, docTotal, fmtNum, num, normText } from "./reconcile.js";
-import { parseText } from "./parse.js";
-import { readFile, fromText } from "./extract.js";
+import { KINDS, KIND_ORDER, STAGES, TERMS, reconcileDeal, docTotal, fmtNum, num, normText, refMatch, samePartyName } from "./reconcile.js";
+import { smartParse } from "./parse.js";
+import { readFile, fromText, setReadContext } from "./extract.js";
+import { printQuotation, printSalesOrder } from "./print.js";
 import { aiSettings, saveAiSettings, aiEnabled } from "./ai.js";
 import {
   state, device, persist, persistDevice, onChange, newDeal, deleteDeal, touch, addLog, uid,
@@ -16,6 +17,9 @@ const today = () => { const d = new Date(); return `${String(d.getDate()).padSta
 const when = (t) => t ? new Date(t).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
 const ago = (t) => { const d = (Date.now() - t) / 86400000; return d < 1 ? "today" : d < 2 ? "1 day ago" : `${Math.floor(d)} days ago`; };
 const checkers = () => state.settings.checkers;
+const profile = () => state.settings.profile || {};
+const ourNames = () => [state.settings.company, profile().name].filter((n) => n && !/^your company/i.test(n));
+const syncReadContext = () => setReadContext({ ourNames: ourNames() });
 
 /* ---------------- toasts & notifications ---------------- */
 function toast(msg, kind = "") {
@@ -240,10 +244,10 @@ function stagePanel(d, st, x) {
     return `<td class="${cls} ${numeric ? "num" : ""}">${same ? a : `<span class="a"><span class="side">${L}</span>${a}</span><span class="b"><span class="side">${R}</span>${b}</span>`}</td>`;
   };
   const nf = (dp) => (v) => (v === null || v === undefined || v === "" ? '<span class="muted">—</span>' : fmtNum(v, dp));
-  const items = `<div class="tbl-wrap"><table class="cmp"><thead><tr><th>Item</th><th>Quality / grade</th><th class="num">Qty</th><th>Unit</th><th class="num">Rate</th><th class="num">Amount</th><th>Result</th></tr></thead><tbody>
-    ${r.rows.map((row) => `<tr class="row-${row.status}">${cmpCell(row, "name")}${cmpCell(row, "spec")}${cmpCell(row, "qty", nf(3), true)}${cmpCell(row, "unit")}${cmpCell(row, "rate", nf(4), true)}${cmpCell(row, "amount", nf(2), true)}
+  const items = `<div class="tbl-wrap"><table class="cmp"><thead><tr><th>Item</th><th>Quality / grade</th><th class="num">Qty</th><th>Unit</th><th class="num">Rate</th><th class="num">Amount</th><th class="num">GST %</th><th>Result</th></tr></thead><tbody>
+    ${r.rows.map((row) => `<tr class="row-${row.status}">${cmpCell(row, "name")}${cmpCell(row, "spec")}${cmpCell(row, "qty", nf(3), true)}${cmpCell(row, "unit")}${cmpCell(row, "rate", nf(4), true)}${cmpCell(row, "amount", nf(2), true)}${cmpCell(row, "gst", nf(2), true)}
     <td>${!row.left ? `<span class="pill crit">Extra in ${esc(R)}</span>` : !row.right ? `<span class="pill crit">Missing in ${esc(R)}</span>` : row.status === "crit" ? '<span class="pill crit">Mismatch</span>' : row.status === "warn" ? '<span class="pill warn">Review</span>' : '<span class="pill ok">Match</span>'}</td></tr>`).join("")}
-    ${!r.rows.length ? `<tr><td colspan="7" class="muted">No items in either document.</td></tr>` : ""}
+    ${!r.rows.length ? `<tr><td colspan="8" class="muted">No items in either document.</td></tr>` : ""}
   </tbody></table></div>`;
   const terms = r.terms.length ? `<h4 class="lbl" style="margin:14px 0 6px">Terms & conditions</h4><div class="tbl-wrap"><table><thead><tr><th>Term</th><th>${esc(L)}</th><th>${esc(R)}</th><th>Result</th></tr></thead><tbody>
     ${r.terms.map((t) => `<tr class="row-${t.status === "info" ? "ok" : t.status}"><td><b>${esc(t.label)}</b></td><td class="${t.status === "crit" ? "crit" : t.status === "warn" && t.left ? "warn" : ""}">${esc(t.left) || '<span class="muted">not stated</span>'}</td><td class="${t.status === "crit" ? "crit" : t.status === "warn" && t.right ? "warn" : ""}">${esc(t.right) || '<span class="muted">not stated</span>'}</td>
@@ -327,8 +331,13 @@ function guessDeal(doc) {
   if (prev) {
     const byRef = deals.find((d) => d.docs?.[prev]?.docNo && ref.includes(normText(d.docs[prev].docNo)));
     if (byRef) return byRef.id;
-    const p = normText(doc.party || "");
-    const byParty = p && deals.find((d) => d.docs?.[prev] && !d.docs?.[doc.kind] && normText(dealName(d)).split(" ").slice(0, 2).join(" ") === p.split(" ").slice(0, 2).join(" "));
+    // the RFQ number travels through the whole chain: quotation "RFQ Ref. No.", PO "RFQ No"
+    const rfqNo = doc.rfqRef || (doc.kind === "quotation" ? doc.ref : "");
+    if (rfqNo) {
+      const byRfq = deals.find((d) => [d.docs?.rfq?.docNo, d.docs?.quotation?.rfqRef, d.docs?.quotation?.ref, d.docs?.po?.rfqRef].some((x) => x && refMatch(x, rfqNo) && normText(x).replace(/\s/g, "").length > 3));
+      if (byRfq) return byRfq.id;
+    }
+    const byParty = doc.party && deals.find((d) => d.docs?.[prev] && !d.docs?.[doc.kind] && samePartyName(dealName(d), doc.party));
     if (byParty) return byParty.id;
   }
   return "new";
@@ -347,16 +356,42 @@ function renderPending() {
       <td><b class="num">${esc(p.doc.docNo || "—")}</b><div class="muted">${esc(p.doc.party || "")} ${esc(p.doc.date || "")}</div></td>
       <td class="num">${p.doc.items.length}</td>
       <td><select data-pk="${p.key}" data-f="deal">${opts(p.dealId)}</select>${exists ? `<div class="pill warn" style="margin-top:4px">Replaces existing ${KINDS[p.doc.kind].label}</div>` : ""}</td>
-      <td><button class="small ghost" data-act="droppending" data-k="${p.key}">✕</button></td></tr>`; }).join("")}
+      <td><button class="small ghost" data-act="droppending" data-k="${p.key}">✕</button></td></tr>
+      <tr class="preview"><td colspan="6">${previewItems(p.doc)}</td></tr>`; }).join("")}
     </tbody></table></div></div>`;
 }
+// What the reader extracted, so a misread is visible before it is saved.
+function previewItems(doc) {
+  if (!doc.items.length) return `<span class="muted">No items read — you can type them in after saving.</span>`;
+  const t = doc.terms || {};
+  const facts = [["Ref", doc.ref || doc.rfqRef], ["Payment", t.payment], ["Incoterms", t.shipment], ["Taxes", t.taxes], ["Validity", t.validity]].filter(([, v]) => v);
+  return `<table class="mini"><thead><tr><th>Item</th><th>Grade</th><th>HSN</th><th class="num">Qty</th><th>Unit</th><th class="num">Rate</th><th class="num">Amount</th><th class="num">GST %</th></tr></thead><tbody>
+    ${doc.items.map((it) => `<tr class="${(it.flags || []).some((f) => !/worked out/.test(f)) ? "flag" : ""}"><td>${esc(it.name)}${(it.flags || []).map((f) => `<div class="flagtxt">${esc(f)}</div>`).join("")}</td><td>${esc(it.spec || "")}</td><td>${esc(it.hsn || "")}</td>
+    <td class="num">${fmtNum(it.qty, 3)}</td><td>${esc(it.unit || "")}</td><td class="num">${fmtNum(it.rate, 4)}</td><td class="num">${fmtNum(it.amount)}</td><td class="num">${it.gst ?? "—"}</td></tr>`).join("")}
+    </tbody></table>${facts.length ? `<div class="muted" style="font-size:12px;margin-top:4px">${facts.map(([k, v]) => `<b>${k}:</b> ${esc(v)}`).join(" · ")}</div>` : ""}`;
+}
+
+// The customer's PO prints our details in its "Vendor" box; use them for our letterhead if Settings is still empty.
+function adoptVendorProfile(doc) {
+  const v = doc.vendor, p = profile();
+  if (!v || !v.name || p.name || !(doc.kind === "po" || doc.kind === "rfq")) return;
+  state.settings.profile = { ...p, name: v.name, address: (v.address || []).join("\n"), gstin: v.gstin || "", stateCode: (v.gstin || "").slice(0, 2) };
+  if (/^your company/i.test(state.settings.company)) state.settings.company = v.name;
+  state.settings.updatedAt = Date.now();
+  syncReadContext();
+  toast(`Our company details were taken from the ${KINDS[doc.kind].label} (“${v.name}”) — check them in Settings`, "ok");
+}
+
 function commitPending() {
   let last = null;
   for (const p of pending) {
     let d = p.dealId === "new" ? null : state.deals[p.dealId];
     if (!d) d = newDeal(p.doc.party || "");
     if (!d.customer && p.doc.party) d.customer = p.doc.party;
+    // a portal account code ("ACME_RM") gives way to the full company name from a later PO
+    else if (p.doc.party && /^[A-Z0-9_\-]+$/.test(d.customer || "") && /\s/.test(p.doc.party) && samePartyName(d.customer, p.doc.party)) d.customer = p.doc.party;
     d.docs[p.doc.kind] = { ...p.doc, savedAt: Date.now() };
+    adoptVendorProfile(p.doc);
     addLog(d, `${KINDS[p.doc.kind].label} ${p.doc.docNo || ""} added from ${p.doc.source?.name || "text"}`);
     touch(d);
     if (p.doc.kind === "rfq") device.notified[d.id] = true;
@@ -379,7 +414,8 @@ function openEditor(dealId, kind, doc) {
   if (!draft.doc.items.length) draft.doc.items.push(blankItem());
   renderEditor();
 }
-const blankItem = () => ({ name: "", spec: "", pack: "", qty: null, unit: "", rate: null, amount: null });
+const blankItem = () => ({ name: "", spec: "", code: "", hsn: "", pack: "", qty: null, unit: "", rate: null, amount: null, gst: null, schedule: "" });
+const PREV = { quotation: "rfq", po: "quotation", so: "po" };
 function renderEditor() {
   const { doc, kind, tab } = draft;
   const m = $("#modal");
@@ -388,20 +424,26 @@ function renderEditor() {
     <div class="modal-head"><h3>${KINDS[kind].long}${doc.docNo ? " · " + esc(doc.docNo) : ""}</h3><div class="row"><button data-act="ed-cancel">Cancel</button><button class="primary" data-act="ed-save">Save & reconcile</button></div></div>
     <div class="modal-body">
       ${doc.aiRead ? `<div class="warnbox">Read by AI — please glance over the figures.</div>` : doc.source ? `<div class="warnbox">Read automatically from “${esc(doc.source.name)}”. Check items and terms, correct anything misread, then save.</div>` : ""}
+      ${(doc.flags || []).length ? `<div class="warnbox">${doc.flags.map(esc).join("<br>")}</div>` : ""}
       <div class="fields">
         ${fld("docNo", `${KINDS[kind].label} number`)}${fld("date", "Date")}${fld("party", "Customer")}
-        ${kind !== "rfq" ? fld("ref", `Refers to ${KINDS[{ quotation: "rfq", po: "quotation", so: "po" }[kind]].label} no.`) : ""}${fld("currency", "Currency")}
+        ${kind !== "rfq" ? fld("ref", `Refers to ${KINDS[PREV[kind]].label} no.`) : ""}${kind !== "rfq" && kind !== "quotation" ? fld("rfqRef", "RFQ no.") : ""}${fld("currency", "Currency")}
       </div>
-      <div class="seg" style="margin-bottom:10px">${[["items", `Items (${doc.items.length})`], ["terms", "Terms & conditions"], ["raw", "Original text"]].map(([k, l]) => `<button class="${tab === k ? "on" : ""}" data-act="ed-tab" data-t="${k}">${l}</button>`).join("")}</div>
-      ${tab === "items" ? `<div class="tbl-wrap"><table class="edit"><thead><tr><th>#</th><th style="min-width:220px">Item / product (with strength)</th><th>Quality / grade</th><th>Pack</th><th class="num">Qty</th><th>Unit</th><th class="num">Rate</th><th class="num">Amount</th><th></th></tr></thead><tbody>
-        ${doc.items.map((it, i) => `<tr><td class="muted">${i + 1}</td>
-          <td><input data-i="${i}" data-f="name" value="${esc(it.name)}"></td><td><input data-i="${i}" data-f="spec" value="${esc(it.spec)}" placeholder="IP / BP / USP"></td>
-          <td><input data-i="${i}" data-f="pack" value="${esc(it.pack)}"></td><td><input class="n" data-i="${i}" data-f="qty" value="${it.qty ?? ""}" inputmode="decimal"></td>
-          <td><input data-i="${i}" data-f="unit" value="${esc(it.unit)}" style="width:70px"></td><td><input class="n" data-i="${i}" data-f="rate" value="${it.rate ?? ""}" inputmode="decimal"></td>
-          <td><input class="n" data-i="${i}" data-f="amount" value="${it.amount ?? ""}" placeholder="${num(it.qty) !== null && num(it.rate) !== null ? fmtNum(num(it.qty) * num(it.rate)) : ""}" inputmode="decimal"></td>
-          <td><button class="small ghost" data-act="ed-delrow" data-i="${i}" title="Remove">✕</button></td></tr>`).join("")}
+      <div class="seg" style="margin-bottom:10px">${[["items", `Items (${doc.items.length})`], ["terms", "Terms & conditions"], ["details", "Addresses & other details"], ["raw", "Original text"]].map(([k, l]) => `<button class="${tab === k ? "on" : ""}" data-act="ed-tab" data-t="${k}">${l}</button>`).join("")}</div>
+      ${tab === "items" ? `<div class="tbl-wrap"><table class="edit"><thead><tr><th>#</th><th style="min-width:200px">Item / product (with strength)</th><th>Quality / grade</th><th>Item code</th><th>HSN</th><th class="num">Qty</th><th>Unit</th><th class="num">Rate</th><th class="num">Amount</th><th class="num">GST %</th><th>Delivery date</th><th></th></tr></thead><tbody>
+        ${doc.items.map((it, i) => { const fl = (it.flags || []).filter((f) => !/worked out/.test(f)); const bad = (f) => fl.some((x) => (f === "rate" && /rate/i.test(x)) || (f === "amount" && /amount/i.test(x)) || (f === "qty" && /quantity|qty/i.test(x)) || (f === "name" && /name/i.test(x))) ? " bad" : "";
+          return `<tr class="${fl.length ? "flag" : ""}"><td class="muted">${i + 1}</td>
+          <td><input class="${bad("name")}" data-i="${i}" data-f="name" value="${esc(it.name)}">${fl.map((f) => `<div class="flagtxt">${esc(f)}</div>`).join("")}</td><td><input data-i="${i}" data-f="spec" value="${esc(it.spec)}" placeholder="IP / BP / USP"></td>
+          <td><input data-i="${i}" data-f="code" value="${esc(it.code || "")}" style="width:80px"></td><td><input data-i="${i}" data-f="hsn" value="${esc(it.hsn || "")}" style="width:86px"></td>
+          <td><input class="n${bad("qty")}" data-i="${i}" data-f="qty" value="${it.qty ?? ""}" inputmode="decimal"></td>
+          <td><input data-i="${i}" data-f="unit" value="${esc(it.unit)}" style="width:60px"></td><td><input class="n${bad("rate")}" data-i="${i}" data-f="rate" value="${it.rate ?? ""}" inputmode="decimal"></td>
+          <td><input class="n${bad("amount")}" data-i="${i}" data-f="amount" value="${it.amount ?? ""}" placeholder="${num(it.qty) !== null && num(it.rate) !== null ? fmtNum(num(it.qty) * num(it.rate)) : ""}" inputmode="decimal"></td>
+          <td><input class="n" data-i="${i}" data-f="gst" value="${it.gst ?? ""}" inputmode="decimal" style="width:56px"></td><td><input data-i="${i}" data-f="schedule" value="${esc(it.schedule || "")}" style="width:96px"></td>
+          <td><button class="small ghost" data-act="ed-delrow" data-i="${i}" title="Remove">✕</button></td></tr>`; }).join("")}
         </tbody></table></div>
         <div class="row" style="margin-top:8px"><button class="small" data-act="ed-addrow">+ Add item</button><span class="grow"></span><span class="lbl">Total</span> <b class="num" id="ed-total">${fmtNum(total)}</b></div>`
+      : tab === "details" ? `<div class="fields">${fld("partyGstin", "Customer GSTIN")}${fld("vendorCode", "Our vendor code (at customer)")}${fld("deliveryState", "Delivery state (e.g. 24-Gujarat)")}${kind === "so" ? fld("poDate", "Customer PO date") : ""}${kind === "quotation" ? fld("rfqDate", "Date of RFQ") : ""}${fld("contact", "Kind attn.")}${fld("remarks", "Remarks")}</div>
+        <div class="terms-grid"><label class="field"><span class="lbl">Bill to</span><textarea rows="5" data-hl="billTo">${esc((doc.billTo || []).join("\n"))}</textarea></label><label class="field"><span class="lbl">Ship to</span><textarea rows="5" data-hl="shipTo">${esc((doc.shipTo || []).join("\n"))}</textarea></label></div>`
       : tab === "terms" ? `<div class="terms-grid">${TERMS.map((t) => `<label class="field"><span class="lbl">${esc(t.label)}${t.critical ? " ·  key" : ""}</span><textarea rows="2" data-term="${t.key}">${esc(doc.terms?.[t.key] || "")}</textarea></label>`).join("")}</div>`
       : `<p class="muted">The text the app read. Edit it and press “Read again” if the extraction missed something.</p><textarea id="ed-raw" rows="16" style="font:12px/1.45 var(--mono)">${esc(doc.rawText || "")}</textarea><div class="row" style="margin-top:8px"><button data-act="ed-reparse">Read again from this text</button></div>`}
     </div></div></div>`;
@@ -414,7 +456,7 @@ function saveEditor() {
   const doc = draft.doc;
   doc.kind = draft.kind;
   doc.items = doc.items.filter((it) => String(it.name || "").trim() || num(it.qty) !== null);
-  for (const it of doc.items) { it.qty = num(it.qty); it.rate = num(it.rate); it.amount = num(it.amount); }
+  for (const it of doc.items) { it.qty = num(it.qty); it.rate = num(it.rate); it.amount = num(it.amount); it.gst = num(it.gst); }
   const isNew = !d.docs[draft.kind];
   d.docs[draft.kind] = { ...doc, savedAt: Date.now() };
   if (!d.customer && doc.party) d.customer = doc.party;
@@ -443,17 +485,13 @@ function printHtml(title, body) {
   <script>setTimeout(function(){window.print()},400)<\/script></body></html>`);
   w.document.close();
 }
-function docTableHtml(doc) {
-  const total = docTotal(doc);
-  return `<table><thead><tr><th>#</th><th>Item</th><th>Quality</th><th class="n">Qty</th><th>Unit</th><th class="n">Rate</th><th class="n">Amount</th></tr></thead><tbody>
-  ${doc.items.map((it, i) => `<tr><td>${i + 1}</td><td>${esc(it.name)}</td><td>${esc(it.spec || "")}</td><td class="n">${fmtNum(it.qty, 3)}</td><td>${esc(it.unit || "")}</td><td class="n">${fmtNum(it.rate, 4)}</td><td class="n">${fmtNum(num(it.amount) ?? (num(it.qty) || 0) * (num(it.rate) || 0))}</td></tr>`).join("")}
-  <tr class="tot"><td colspan="6">Total ${esc(doc.currency || "")}</td><td class="n">${fmtNum(total)}</td></tr></tbody></table>
-  <h2>Terms & conditions</h2><table><tbody>${TERMS.filter((t) => doc.terms?.[t.key]).map((t) => `<tr><td style="width:30%"><b>${esc(t.label)}</b></td><td>${esc(doc.terms[t.key])}</td></tr>`).join("")}</tbody></table>`;
-}
 function printDoc(d, kind) {
   const doc = d.docs[kind];
-  printHtml(`${KINDS[kind].long} ${doc.docNo || ""}`, `<h1>${KINDS[kind].long}</h1><div class="meta"><div><b>From:</b> ${esc(state.settings.company)}</div><div><b>No.:</b> ${esc(doc.docNo)}</div>
-    <div><b>To:</b> ${esc(doc.party || dealName(d))}</div><div><b>Date:</b> ${esc(doc.date)}</div>${doc.ref ? `<div><b>Reference:</b> ${esc(doc.ref)}</div>` : ""}</div>${docTableHtml(doc)}`);
+  const p = profile();
+  if (!p.name && !p.address) toast("Tip: add our company address, GSTIN and contact in Settings → Company profile for the letterhead", "");
+  const args = { doc: { ...doc, party: doc.party || dealName(d) }, rfq: d.docs.rfq, po: d.docs.po, profile: p, company: state.settings.company };
+  const ok = kind === "so" ? printSalesOrder(args) : printQuotation(args);
+  if (!ok) toast("Allow pop-ups to print / save as PDF", "crit");
 }
 function printReport(d) {
   const { rec, si } = dealAlerts(d);
@@ -478,8 +516,8 @@ function exportXlsx(d) {
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(sum), "Summary");
   for (const k of KIND_ORDER) {
     const doc = d.docs?.[k]; if (!doc) continue;
-    const rows = [[KINDS[k].long, doc.docNo], ["Date", doc.date], ["Customer", doc.party], [], ["Item", "Quality", "Pack", "Qty", "Unit", "Rate", "Amount"]];
-    doc.items.forEach((it) => rows.push([it.name, it.spec, it.pack, it.qty, it.unit, it.rate, it.amount]));
+    const rows = [[KINDS[k].long, doc.docNo], ["Date", doc.date], ["Customer", doc.party], [], ["Item", "Quality", "Item code", "HSN", "Pack", "Qty", "Unit", "Rate", "Amount", "GST %", "Delivery date"]];
+    doc.items.forEach((it) => rows.push([it.name, it.spec, it.code || "", it.hsn || "", it.pack, it.qty, it.unit, it.rate, it.amount, it.gst ?? "", it.schedule || ""]));
     rows.push([]); TERMS.forEach((t) => doc.terms?.[t.key] && rows.push([t.label, doc.terms[t.key]]));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), KINDS[k].label.slice(0, 30));
   }
@@ -502,8 +540,15 @@ function viewSettings() {
   <div class="page-head"><div><h2>Settings</h2><p>Checker names, team sharing, AI reader and backups.</p></div></div>
   <div class="panel"><div class="panel-head"><div><h3>Checker master list</h3><div class="sub">The three people who sign every stage, in order. Level 2 can only tick after level 1, level 3 after level 2. Names can be changed any time.</div></div></div>
     <div class="fields">${[0, 1, 2].map((i) => `<label class="field"><span class="lbl">Level ${i + 1} checker</span><input data-checker="${i}" value="${esc(checkers()[i] || "")}"></label>`).join("")}
-    <label class="field"><span class="lbl">Our company name (on quotations / SO)</span><input id="company" value="${esc(state.settings.company)}"></label></div>
+    </div>
     <div class="row"><button class="primary" data-act="savecheckers">Save names</button><span class="muted">Each person picks their own name in the “I am…” box at the top right on their device.</span></div></div>
+
+  <div class="panel"><div class="panel-head"><div><h3>Company profile (letterhead on Quotation &amp; Sales Order PDFs)</h3><div class="sub">Filled automatically from the “Vendor” box of the first customer PO you upload, if empty. Shared with the team.</div></div></div>
+    <div class="fields">${[["name", "Company name"], ["gstin", "GSTIN"], ["pan", "PAN"], ["phone", "Phone"], ["email", "Email"], ["contact", "Contact person"], ["drugLic", "Drug licence no."], ["website", "Website"]].map(([k, l]) => `<label class="field"><span class="lbl">${l}</span><input data-prof="${k}" value="${esc(profile()[k] || (k === "name" && !/^your company/i.test(state.settings.company) ? state.settings.company : ""))}"></label>`).join("")}</div>
+    <div class="terms-grid"><label class="field"><span class="lbl">Address (one line per row)</span><textarea rows="4" data-prof="address">${esc(profile().address || "")}</textarea></label>
+    <label class="field"><span class="lbl">Quotation terms &amp; conditions (printed on page 2)</span><textarea rows="4" data-prof="quoteTnc">${esc(profile().quoteTnc || "")}</textarea></label>
+    <label class="field"><span class="lbl">Sales order terms &amp; conditions (printed on page 2)</span><textarea rows="4" data-prof="soTnc">${esc(profile().soTnc || "")}</textarea></label></div>
+    <div class="row" style="margin-top:10px"><button class="primary" data-act="saveprofile">Save company profile</button><span class="muted">State for GST (CGST+SGST vs IGST) is taken from the first 2 digits of the GSTIN.</span></div></div>
 
   <div class="panel"><div class="panel-head"><div><h3>Team sharing (one workspace for all 3 checkers)</h3><div class="sub">Status: <b>${esc(syncStatus.msg)}</b></div></div></div>
     <p class="muted" style="margin-top:0">Data is saved — encrypted with your team passphrase — in this GitHub repository, on its own branch. Create a <b>fine-grained GitHub token</b> limited to this one repository with <b>Contents: Read and write</b> (github.com → Settings → Developer settings → Fine-grained tokens), paste it below, choose a passphrase, connect, then send the invite link privately to the checkers. Opening the link sets up their device; no logins.</p>
@@ -532,13 +577,13 @@ function viewHelp() {
   <ol class="steps-help">
     <li><b>RFQ arrives.</b> Drop the customer's RFQ (PDF, Excel, email or pasted text) in <a href="#/add">Add documents</a>. A new deal opens and the Dashboard shows <i>“New RFQ — prepare quotation”</i> to everyone on the team.</li>
     <li><b>Prepare the quotation.</b> Press <i>Create from RFQ</i>: items and terms are copied — fill in your rates, payment, delivery and shipment terms. Or upload the quotation you made. The app checks it covers every RFQ item in the asked quantity and quality.</li>
-    <li><b>Send it.</b> <i>PDF</i> prints a branded quotation, <i>Email</i> opens your mail app with the summary. Tick <i>Sent to customer</i>.</li>
+    <li><b>Send it.</b> <i>PDF</i> prints the quotation in the buyer-portal layout (Quotation No., RFQ Ref., validity, price basis, and per item HSN, quantity, basic price, GST %, total cost and payment terms) on your letterhead from Settings, <i>Email</i> opens your mail app with the summary. Tick <i>Sent to customer</i>.</li>
     <li><b>Purchase order comes in.</b> Drop the PO. It is filed to the right deal automatically (by quotation number or customer) and compared with the quotation: item, quantity, quality/grade, rate, amount, payment, delivery, shipment, taxes, shelf life, documents, validity. Every difference is listed at the top in plain words.</li>
     <li><b>Three-level sign-off.</b> Level 1 ticks and reconciles first, then level 2, then level 3. Mismatches need a remark. If a document is changed after someone ticked, their tick is marked out of date and must be redone.</li>
-    <li><b>Sales order.</b> Press <i>Create from PO</i> (or upload your SO). It is compared with the PO in the same way and signed off by the three checkers. Then <i>Mark completed</i>.</li>
+    <li><b>Sales order.</b> Press <i>Create from PO</i> (or upload your SO). Its <i>PDF</i> mirrors the customer's PO layout: three address boxes, payment and Incoterms, PO and RFQ references, a conditions table (basic price, CGST + SGST or IGST), the amount in words and your terms page. It is compared with the PO in the same way and signed off by the three checkers. Then <i>Mark completed</i>.</li>
   </ol>
   <div class="panel" style="margin-top:14px"><h3 style="font:800 18px var(--display);margin-bottom:6px">What counts as a mismatch</h3>
-  <p class="muted" style="margin:0">Red (<b>Mismatch</b>): item missing or extra, strength, quantity, quality/grade (IP/BP/USP…), rate, order value, currency, payment / delivery / shipment / taxes / shelf-life terms, PO after quotation validity. Amber (<b>Review</b>): unit, a term stated in only one document, other wording differences, arithmetic errors, reference numbers. Blue (<b>Note</b>): same item worded differently.</p></div>`;
+  <p class="muted" style="margin:0">Red (<b>Mismatch</b>): item missing or extra, strength, quantity, quality/grade (IP/BP/USP…), rate, GST %, order value, currency, payment / delivery / shipment / taxes / shelf-life terms, PO after quotation validity. Amber (<b>Review</b>): unit, HSN code, item code, delivery date, a term stated in only one document, other wording differences, arithmetic errors, reference numbers. Blue (<b>Note</b>): same item or term worded differently (e.g. “Delivered At Place” vs “DAP”).</p></div>`;
 }
 
 /* ---------------- demo ---------------- */
@@ -577,14 +622,17 @@ document.addEventListener("click", async (e) => {
     case "edit": openEditor(d.id, b.dataset.kind); break;
     case "mkquote": {
       const r = d.docs.rfq, n = Object.values(state.deals).filter((x) => x.docs?.quotation).length + 1;
-      openEditor(d.id, "quotation", { kind: "quotation", docNo: `Q/${new Date().getFullYear()}/${String(n).padStart(4, "0")}`, date: today(), party: r.party || dealName(d), ref: r.docNo || "", currency: r.currency || "INR",
-        items: r.items.map((it) => ({ ...it, rate: it.rate ?? null, amount: null })), terms: { ...r.terms } });
+      openEditor(d.id, "quotation", { kind: "quotation", docNo: `Q/${new Date().getFullYear()}/${String(n).padStart(4, "0")}`, date: today(), party: r.party || dealName(d), ref: r.docNo || "", rfqRef: r.docNo || "", rfqDate: r.date || "", currency: r.currency || "INR",
+        billTo: r.billTo || [], shipTo: r.shipTo || [], partyGstin: r.partyGstin || "", vendorCode: r.vendorCode || "", deliveryState: r.deliveryState || "", contact: r.contact || "", remarks: r.remarks || "",
+        items: r.items.map((it) => ({ ...it, flags: [], rate: it.rate ?? null, amount: null })), terms: { ...r.terms } });
       break;
     }
     case "mkso": {
       const p = d.docs.po, n = Object.values(state.deals).filter((x) => x.docs?.so).length + 1;
-      openEditor(d.id, "so", { kind: "so", docNo: `SO/${new Date().getFullYear()}/${String(n).padStart(4, "0")}`, date: today(), party: p.party || dealName(d), ref: p.docNo || "", currency: p.currency || d.docs.quotation?.currency || "INR",
-        items: p.items.map((it) => ({ ...it })), terms: { ...p.terms } });
+      openEditor(d.id, "so", { kind: "so", docNo: `SO/${new Date().getFullYear()}/${String(n).padStart(4, "0")}`, date: today(), party: p.party || dealName(d), ref: p.docNo || "", poDate: p.date || "", rfqRef: p.rfqRef || d.docs.quotation?.rfqRef || d.docs.rfq?.docNo || "",
+        currency: p.currency || d.docs.quotation?.currency || "INR", billTo: p.billTo || [], shipTo: p.shipTo || [], partyGstin: p.partyGstin || "", vendorCode: p.vendorCode || d.docs.quotation?.vendorCode || "",
+        deliveryState: p.deliveryState || d.docs.quotation?.deliveryState || "", remarks: p.remarks || "", gstSplit: p.gstSplit || "",
+        items: p.items.map((it) => ({ ...it, flags: [] })), terms: { ...p.terms } });
       break;
     }
     case "mailquote": mailQuote(d); break;
@@ -629,7 +677,7 @@ document.addEventListener("click", async (e) => {
     case "ed-addrow": draft.doc.items.push(blankItem()); renderEditor(); break;
     case "ed-delrow": draft.doc.items.splice(+b.dataset.i, 1); renderEditor(); break;
     case "ed-reparse": {
-      const t = $("#ed-raw").value; const p = parseText(t, draft.kind);
+      const t = $("#ed-raw").value; const p = smartParse({ text: t }, draft.kind, { ourNames: ourNames() });
       draft.doc = { ...draft.doc, ...Object.fromEntries(Object.entries(p).filter(([k, v]) => k !== "kind" && (Array.isArray(v) ? v.length : v && (typeof v !== "object" || Object.keys(v).length)))), rawText: t };
       draft.tab = "items"; renderEditor(); toast(`Read ${p.items.length} item(s) from the text`); break;
     }
@@ -642,8 +690,17 @@ document.addEventListener("click", async (e) => {
       const names = $$("[data-checker]").map((i) => i.value.trim() || `Checker ${+i.dataset.checker + 1}`);
       const old = state.settings.checkers;
       if (old.includes(device.me)) { device.me = names[old.indexOf(device.me)]; persistDevice(); }
-      state.settings.checkers = names; state.settings.company = $("#company").value.trim() || state.settings.company; state.settings.updatedAt = Date.now();
+      state.settings.checkers = names; state.settings.updatedAt = Date.now();
       persist(); toast("Checker names saved", "ok"); break;
+    }
+    case "saveprofile": {
+      const prof = { ...profile() };
+      $$("[data-prof]").forEach((i) => (prof[i.dataset.prof] = i.value.trim()));
+      prof.stateCode = (prof.gstin.match(/^\d{2}/) || [""])[0];
+      state.settings.profile = prof;
+      if (prof.name) state.settings.company = prof.name;
+      state.settings.updatedAt = Date.now();
+      syncReadContext(); persist(); toast("Company profile saved", "ok"); break;
     }
     case "connect": {
       device.sync = { repo: $("#s-repo").value.trim(), branch: $("#s-branch").value.trim(), path: $("#s-path").value.trim(), token: $("#s-token").value.trim(), passphrase: $("#s-pass").value };
@@ -669,6 +726,7 @@ document.addEventListener("input", (e) => {
   const t = e.target;
   if (!draft) return;
   if (t.dataset.hf) draft.doc[t.dataset.hf] = t.value;
+  if (t.dataset.hl) draft.doc[t.dataset.hl] = t.value.split("\n").map((x) => x.trim()).filter(Boolean);
   if (t.dataset.term) { draft.doc.terms = draft.doc.terms || {}; if (t.value.trim()) draft.doc.terms[t.dataset.term] = t.value; else delete draft.doc.terms[t.dataset.term]; }
   if (t.dataset.f && t.dataset.i !== undefined && t.closest("table.edit")) {
     draft.doc.items[+t.dataset.i][t.dataset.f] = t.value;
@@ -736,6 +794,8 @@ $("#theme").addEventListener("click", () => {
 });
 $("#sync").addEventListener("click", () => { if (syncConfigured()) syncNow(); else location.hash = "#/settings"; });
 
+syncReadContext();
+onChange((reason) => { if (reason === "remote") syncReadContext(); });
 if (acceptInvite()) toast("Team workspace connected on this device. Pick your name in “I am…” (top right).", "ok");
 // mark existing RFQs as already notified on first run so only new ones raise alerts
 if (!device.initialised) { for (const id of Object.keys(state.deals)) device.notified[id] = true; device.initialised = true; persistDevice(); }
