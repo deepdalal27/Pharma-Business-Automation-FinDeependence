@@ -1,0 +1,24 @@
+From: purchase@sunrisehealthcare.example
+Subject: Request for Quotation - API requirement
+
+REQUEST FOR QUOTATION
+RFQ No: SHC/RFQ/2026/118
+Date: 02/12/2026
+Customer: Sunrise Healthcare Pvt Ltd
+
+Dear Sir,
+Kindly quote your best rates for the following:
+
+Item Description | Grade | Quantity | Unit
+Paracetamol 500mg | IP | 2000 | kg
+Amoxicillin Trihydrate | BP | 500 | kg
+Metformin Hydrochloride | USP | 1000 | kg
+
+Payment terms: 30 days from invoice
+Delivery: within 3 weeks of PO
+Shipment: Ex-works Ahmedabad
+Shelf life: minimum 80% remaining at dispatch
+Documents required: COA, MSDS with each batch
+
+Regards,
+Purchase Team
