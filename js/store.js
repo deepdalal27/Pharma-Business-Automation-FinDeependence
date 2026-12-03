@@ -8,6 +8,8 @@ const LS_DEVICE = "pod.device.v1";
 export const DEFAULT_SETTINGS = {
   company: "Your Company Pvt Ltd",
   checkers: ["Checker 1", "Checker 2", "Checker 3"],
+  // our letterhead for printed quotations / sales orders: name, address, gstin, pan, phone, email, contact, quoteTnc, soTnc
+  profile: {},
   updatedAt: 0,
 };
 

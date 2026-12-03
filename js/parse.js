@@ -1,6 +1,7 @@
 // Rule-based extraction: turns text (from PDF, email, pasted text) or spreadsheet rows into a structured
 // order document { kind, docNo, date, party, ref, currency, items[], terms{} }. Pure functions; node-testable.
 import { TERMS, num, parseDate } from "./reconcile.js";
+import { parseLayout, validateDoc, itemsScore, textToLines, rowsToLines, linesToText, boilerplateStart } from "./layout.js";
 
 const KIND_WORDS = {
   rfq: [/request\s+for\s+(quotation|quote|proposal)/, /\brfq\b/, /\benquiry\b/, /\binquiry\b/, /please\s+(quote|send.*(quote|quotation|offer))/, /\bkindly\s+quote\b/, /requirement/],
@@ -14,10 +15,12 @@ export function detectKind(text) {
   const head = lines.slice(0, 15).join("\n"), all = lines.join("\n");
   const title = lines.filter((l) => l.trim() && !/^(from|to|subject|date|cc)\s*:/.test(l.trim()))[0] || "";
   const score = {};
+  // the kind named first in the title wins: "Quotation for RFQ …" is a quotation, "Sales Order against PO …" an SO
+  let titleKind = null, titlePos = Infinity;
+  for (const [k, res] of Object.entries(KIND_WORDS)) for (const re of res) { const m = title.match(re); if (m && m.index < titlePos) { titlePos = m.index; titleKind = k; } }
   for (const [k, res] of Object.entries(KIND_WORDS)) {
-    score[k] = 0;
+    score[k] = k === titleKind ? 8 : 0;
     for (const re of res) {
-      if (re.test(title)) score[k] += 8;
       if (re.test(head)) score[k] += 3;
       const g = new RegExp(re.source, "g");
       score[k] += Math.min(3, (all.match(g) || []).length);
@@ -326,4 +329,39 @@ function decodeWords(s) {
       return t.replace(/_/g, " ").replace(/=([0-9A-F]{2})/gi, (__, x) => String.fromCharCode(parseInt(x, 16)));
     } catch { return t; }
   });
+}
+
+/* ---------------- layout-aware reading (all sources) ---------------- */
+
+const TERM_KEYS = new Set(TERMS.map((t) => t.key));
+
+/**
+ * The main entry point. Reads positioned lines (PDF), spreadsheet rows or plain text with the layout engine,
+ * runs the older text rules as a second opinion, keeps whichever item list is more complete and
+ * arithmetically consistent, then validates and repairs the result.
+ * @param {{lines?, rows?, text?}} src
+ * @param {string} hintKind
+ * @param {{ourNames?: string[]}} ctx
+ */
+export function smartParse(src, hintKind, ctx = {}) {
+  const lines = src.lines || (src.rows ? rowsToLines(src.rows) : textToLines(src.text || ""));
+  const cut = boilerplateStart(lines);
+  const mainText = src.text && !src.lines ? src.text : linesToText(lines.filter((l) => l.idx < cut));
+  const textKind = detectKind(mainText);
+  const lay = parseLayout(lines, hintKind, { ...ctx, textKind });
+  const kind = hintKind || lay.kind || textKind.kind || "rfq";
+  const legacy = src.rows ? parseRows(src.rows, kind) : parseText(mainText, kind);
+  const doc = { ...lay, kind, detectedKind: lay.detectedKind || textKind.kind };
+  for (const f of ["docNo", "date", "party", "ref", "currency"]) if (!doc[f] && legacy[f]) doc[f] = legacy[f];
+  if (!doc.currency) doc.currency = detectCurrency(mainText);
+  if (doc.ref && doc.ref === doc.docNo) doc.ref = "";
+  // positioned PDFs: the layout reader alone (the flat-text rules misread label/value grids)
+  if (!src.lines) for (const [k, v] of Object.entries(legacy.terms || {})) if (TERM_KEYS.has(k) && !doc.terms[k] && v && v.length <= 160) doc.terms[k] = v;
+  const a = validateDoc({ items: (lay.items || []).map((i) => ({ ...i })), terms: {} });
+  const b = validateDoc({ items: (legacy.items || []).map((i) => ({ ...i })), terms: {} });
+  const layoutSolid = a.items.length && a.items.every((i) => i.name && i.qty !== null);
+  doc.items = !layoutSolid && itemsScore(b.items) > itemsScore(a.items) ? legacy.items : lay.items;
+  doc.reader = doc.items === lay.items ? "layout" : "text";
+  doc.rawText = src.text && !src.lines ? src.text : lay.rawText;
+  return validateDoc(doc);
 }

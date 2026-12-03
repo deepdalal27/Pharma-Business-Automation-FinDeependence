@@ -19,8 +19,9 @@ export const STAGES = [
 
 export const TERMS = [
   { key: "payment", label: "Payment terms", critical: true, syn: ["payment terms", "payment term", "terms of payment", "payment", "credit terms", "credit period", "credit"] },
-  { key: "delivery", label: "Delivery / lead time", critical: true, syn: ["delivery schedule", "delivery period", "delivery time", "delivery date", "lead time", "delivery", "dispatch schedule", "dispatch"] },
-  { key: "shipment", label: "Shipment / Incoterms", critical: true, syn: ["incoterms", "incoterm", "price basis", "shipment terms", "shipment", "mode of shipment", "mode of transport", "ship via", "shipping terms", "shipping"] },
+  { key: "delivery", label: "Delivery / lead time", critical: true, syn: ["delivery schedule", "delivery period", "delivery time", "delivery date", "lead time", "delivery", "dispatch schedule"] },
+  { key: "shipment", label: "Shipment / Incoterms", critical: true, syn: ["incoterms", "incoterm", "inco terms", "price basis", "shipment terms", "shipment", "ship via", "shipping terms", "shipping"] },
+  { key: "dispatch", label: "Mode of dispatch", critical: false, syn: ["mode of dispatch", "mode of despatch", "dispatch mode", "mode of shipment", "mode of transport", "transport mode", "dispatch through"] },
   { key: "destination", label: "Destination / delivery place", critical: false, syn: ["port of discharge", "port of destination", "place of delivery", "delivery address", "destination", "ship to", "consignee"] },
   { key: "freight", label: "Freight", critical: false, syn: ["freight charges", "freight", "transport charges", "transportation"] },
   { key: "insurance", label: "Insurance", critical: false, syn: ["insurance", "transit insurance"] },
@@ -35,6 +36,7 @@ export const TERMS = [
 
 // Validity is a quotation-only term; it is checked against the PO date instead of compared as text.
 const TEXT_COMPARE_SKIP = new Set(["validity"]);
+const INFO_IF_ONE_SIDED = new Set(["dispatch", "destination", "documents", "other"]);
 
 /* ---------------- normalisation helpers ---------------- */
 
@@ -144,6 +146,38 @@ export function normText(s) {
     .replace(/\s+/g, " ")
     .trim();
 }
+const INCOTERMS = [["exw", /\bex\s*works\b/g], ["fca", /\bfree carrier\b/g], ["fas", /\bfree alongside ship\b/g], ["fob", /\bfree on board\b/g], ["cfr", /\bcost (and|&) freight\b|\bc\s*&\s*f\b|\bcnf\b/g],
+  ["cif", /\bcost,? insurance (and|&) freight\b/g], ["cpt", /\bcarriage paid to\b/g], ["cip", /\bcarriage (and|&) insurance paid( to)?\b/g], ["dap", /\bdelivered at place\b/g], ["dpu", /\bdelivered at place unloaded\b/g], ["ddp", /\bdelivered duty paid\b/g], ["for", /\bfree on rail\b|\bf\.o\.r\.?/g]];
+
+// Wording-insensitive form of a term: Incoterm names become codes, portal codes such as "-PT60" go,
+// repeated words collapse ("Delivered At Place-DAP" ≡ "Delivered At Place").
+export function termKey(s) {
+  let t = String(s || "").toLowerCase();
+  t = t.replace(/[-–\s]+(pt|pay|pmt)\d+\b/g, " ");
+  for (const [code, re] of INCOTERMS) t = t.replace(re, " " + code + " ");
+  t = normText(t);
+  const seen = new Set();
+  return t.split(" ").filter((w) => w && !["the", "of", "from", "a", "an", "at", "to", "by", "on", "in", "and"].includes(w) && !seen.has(w) && seen.add(w)).join(" ");
+}
+
+/** "same" | "similar" (same figures, nearly the same words) | "different" */
+export function termCompare(a, b) {
+  if (normText(a) === normText(b)) return "same";
+  const ka = termKey(a), kb = termKey(b);
+  if (ka === kb) return "same";
+  const A = new Set(ka.split(" ")), B = new Set(kb.split(" "));
+  if ([...A].every((w) => B.has(w)) || [...B].every((w) => A.has(w))) {
+    const na = numbersIn(ka), nb = numbersIn(kb);
+    const [small, big] = na.length <= nb.length ? [na, nb] : [nb, na];
+    if (small.every((n) => big.includes(n))) return Math.min(A.size, B.size) / Math.max(A.size, B.size) >= 0.6 ? "same" : "similar";
+  }
+  let common = 0; for (const w of A) if (B.has(w)) common++;
+  const dice = (2 * common) / (A.size + B.size);
+  const na = numbersIn(ka).sort().join(), nb = numbersIn(kb).sort().join();
+  if (dice >= 0.75 && na === nb) return "similar";
+  return "different";
+}
+
 function numbersIn(s) {
   return (String(s || "").match(/\d+(?:\.\d+)?/g) || []).map(Number);
 }
@@ -292,6 +326,15 @@ export function reconcileStage(stage, left, right) {
       const ar = num(p.right.amount) ?? (qr !== null && rr !== null ? qr * rr : null);
       if (stage.id !== "quotation" && al !== null && ar !== null && Math.abs(al - ar) > 0.5 && !row.cells.qty && !row.cells.rate)
         mark("amount", sevFor(stage.id, "amount"), `${nm}: line amount ${L} ${fmtNum(al)} vs ${R} ${fmtNum(ar)}`);
+
+      const gl = num(p.left.gst), gr = num(p.right.gst);
+      if (gl !== null && gr !== null && Math.abs(gl - gr) > 1e-6) mark("gst", stage.id === "quotation" ? "warn" : "crit", `${nm}: GST ${L} ${gl}% vs ${R} ${gr}%`);
+      const hl = String(p.left.hsn || "").replace(/\D/g, ""), hr = String(p.right.hsn || "").replace(/\D/g, "");
+      if (hl && hr && !(hl.startsWith(hr) || hr.startsWith(hl))) mark("hsn", "warn", `${nm}: HSN code ${L} ${p.left.hsn} vs ${R} ${p.right.hsn}`);
+      const cl2 = String(p.left.code || "").trim().toLowerCase(), cr2 = String(p.right.code || "").trim().toLowerCase();
+      if (cl2 && cr2 && cl2 !== cr2) mark("code", "warn", `${nm}: item code ${L} ${p.left.code} vs ${R} ${p.right.code}`);
+      const dl = parseDate(p.left.schedule), dr = parseDate(p.right.schedule);
+      if (dl && dr && dl.getTime() !== dr.getTime()) mark("schedule", "warn", `${nm}: delivery schedule ${L} ${p.left.schedule} vs ${R} ${p.right.schedule}`);
     }
     res.rows.push(row);
   }
@@ -307,14 +350,19 @@ export function reconcileStage(stage, left, right) {
     if (!a && !b) continue;
     const row = { key: t.key, label: t.label, left: a, right: b, status: "ok" };
     if (!a || !b) {
-      // RFQs rarely spell out every term; a term we add in the quotation is expected.
-      row.status = stage.id === "quotation" && !a ? "info" : "warn";
+      // RFQs rarely spell out every term; a term we add in the quotation is expected. Dispatch mode and
+      // destination are often printed by only one side's system.
+      row.status = (stage.id === "quotation" && !a) || INFO_IF_ONE_SIDED.has(t.key) ? "info" : "warn";
       if (row.status === "warn") add("warn", "term", `${t.label}: stated in the ${a ? L : R} ("${a || b}") but not in the ${a ? R : L}`);
-    } else if (normText(a) !== normText(b)) {
-      const na = numbersIn(a).join(), nb = numbersIn(b).join();
-      const sev = t.critical ? "crit" : "warn";
-      row.status = sev;
-      add(sev, "term", `${t.label} do not match — ${L} says "${a}" but ${R} says "${b}"${na && nb && na !== nb ? " (figures differ)" : ""}`);
+    } else {
+      const cmp = termCompare(a, b);
+      if (cmp === "similar") { row.status = "info"; add("info", "term", `${t.label} worded differently but equivalent — ${L} "${a}", ${R} "${b}"`); }
+      else if (cmp === "different") {
+        const na = numbersIn(a).join(), nb = numbersIn(b).join();
+        const sev = t.critical ? "crit" : "warn";
+        row.status = sev;
+        add(sev, "term", `${t.label} do not match — ${L} says "${a}" but ${R} says "${b}"${na && nb && na !== nb ? " (figures differ)" : ""}`);
+      }
     }
     res.terms.push(row);
   }
@@ -322,16 +370,21 @@ export function reconcileStage(stage, left, right) {
   // A PO dated after the quotation's validity has run out is a commercial red flag.
   if (stage.id === "po") {
     const qd = parseDate(left.date), pd = parseDate(right.date), vd = validityDays(left.terms?.validity);
-    if (qd && pd && vd) {
-      const exp = new Date(qd.getTime() + vd * 86400000);
-      if (pd > exp) add("crit", "validity", `PO dated ${right.date} is after the quotation validity expired (${left.terms.validity} from ${left.date})`);
-    }
-    if (right.ref && left.docNo && !normText(right.ref).includes(normText(left.docNo)))
+    // validity written as a period ("30 days") or as a date ("02/12/26")
+    const vDate = vd ? null : parseDate(left.terms?.validity);
+    const exp = qd && vd ? new Date(qd.getTime() + vd * 86400000) : vDate;
+    if (pd && exp && pd > exp) add("crit", "validity", `PO dated ${right.date} is after the quotation validity expired (${left.terms.validity}${vd ? " from " + left.date : ""})`);
+    if (right.ref && left.docNo && !refMatch(right.ref, left.docNo))
       add("warn", "reference", `PO refers to quotation "${right.ref}" but the quotation number is "${left.docNo}"`);
+    const qr = left.rfqRef || left.ref;
+    if (right.rfqRef && qr && !refMatch(right.rfqRef, qr))
+      add("warn", "reference", `PO quotes RFQ "${right.rfqRef}" but the quotation was against RFQ "${qr}"`);
   }
-  if (stage.id === "so" && right.ref && left.docNo && !normText(right.ref).includes(normText(left.docNo)))
+  if (stage.id === "so" && right.ref && left.docNo && !refMatch(right.ref, left.docNo))
     add("warn", "reference", `SO refers to PO "${right.ref}" but the PO number is "${left.docNo}"`);
-  if (left.party && right.party && nameSimilarity(left.party, right.party) < 0.34 && normText(left.party) !== normText(right.party))
+  if (stage.id === "quotation" && right.ref && left.docNo && !refMatch(right.ref, left.docNo))
+    add("warn", "reference", `Quotation refers to RFQ "${right.ref}" but the RFQ number is "${left.docNo}"`);
+  if (left.party && right.party && !samePartyName(left.party, right.party))
     add("warn", "party", `Customer name differs: ${L} "${left.party}" vs ${R} "${right.party}"`);
 
   for (const d of [left, right]) for (const i of selfCheck(d)) add(i.sev, i.field, `${KINDS[d.kind]?.label || ""} arithmetic: ${i.msg}`, i.item);
@@ -342,9 +395,27 @@ export function reconcileStage(stage, left, right) {
   return res;
 }
 
+/** "RFQ-26-4018" matches "RM/Hetal/RFQ-26-4018"; "PO 140636870" matches "140636870". */
+export function refMatch(a, b) {
+  const x = normText(a).replace(/\s+/g, ""), y = normText(b).replace(/\s+/g, "");
+  if (!x || !y) return true;
+  return x.includes(y) || y.includes(x);
+}
+
+const PARTY_STOP = new Set(["ltd", "limited", "pvt", "private", "the", "m", "s", "co", "company", "inc", "llp", "india", "rm", "pm"]);
+/** "INTAS_RM" (portal account) and "Intas Pharmaceuticals Limited" are the same customer. */
+export function samePartyName(a, b) {
+  if (normText(a) === normText(b) || nameSimilarity(a, b) >= 0.34) return true;
+  const sig = (s) => normText(String(s).replace(/_/g, " ")).split(" ").filter((w) => w.length > 2 && !PARTY_STOP.has(w));
+  const A = sig(a), B = sig(b);
+  return !!(A[0] && B[0] && (A[0] === B[0] || (A[0].length > 4 && levenshtein(A[0], B[0]) <= 1)));
+}
+
 // A short fingerprint of both documents; a sign-off is only valid for the exact documents it was given on.
 export function signature(left, right) {
-  const pick = (d) => d && JSON.stringify([d.docNo, d.date, d.party, d.currency, d.ref, (d.items || []).map((i) => [i.name, i.spec, i.qty, i.unit, i.rate, i.amount]), d.terms]);
+  // new fields are appended only when present, so sign-offs given before they existed stay valid
+  const extra = (i) => (i.gst != null || i.hsn || i.schedule ? [i.gst ?? null, i.hsn || "", i.schedule || ""] : []);
+  const pick = (d) => d && JSON.stringify([d.docNo, d.date, d.party, d.currency, d.ref, (d.items || []).map((i) => [i.name, i.spec, i.qty, i.unit, i.rate, i.amount, ...extra(i)]), d.terms, ...(d.rfqRef ? [d.rfqRef] : [])]);
   const s = pick(left) + "|" + pick(right);
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }

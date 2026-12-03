@@ -1,6 +1,13 @@
 // Browser-side readers: PDF (pdf.js), Excel/CSV (SheetJS), email (.eml), text. Returns parsed order documents.
-import { parseText, parseRows, parseEml } from "./parse.js";
+import { smartParse, parseEml } from "./parse.js";
+import { buildLines, validateDoc } from "./layout.js";
 import { aiEnabled, aiExtract } from "./ai.js";
+
+// Our own company names, so the reader never takes us for the customer. Set by the app from Settings.
+let readCtx = { ourNames: [] };
+export function setReadContext(ctx) { readCtx = { ...readCtx, ...ctx }; }
+const emptyDoc = (hintKind) => smartParse({ text: "" }, hintKind || "rfq", readCtx);
+const aiDoc = (doc) => validateDoc(doc);
 
 let pdfjs = null;
 async function loadPdf() {
@@ -11,36 +18,25 @@ async function loadPdf() {
   return pdfjs;
 }
 
-// Rebuild visual lines from PDF text runs; wide horizontal gaps become "  " so table columns stay apart.
-export async function pdfToText(buf) {
+// Positioned text: every text run with its x/y/width/font height, per page. layout.js turns this into lines
+// of segments so tables and label/value forms can be read by position instead of by guessing from flat text.
+export async function pdfPages(buf) {
   const lib = await loadPdf();
   const pdf = await lib.getDocument({ data: buf }).promise;
-  const out = [];
+  const pages = [];
   for (let p = 1; p <= pdf.numPages; p++) {
     const page = await pdf.getPage(p);
+    const vp = page.getViewport({ scale: 1 });
     const tc = await page.getTextContent();
-    const rows = [];
+    const items = [];
     for (const it of tc.items) {
       if (!it.str || !it.str.trim()) continue;
-      const x = it.transform[4], y = it.transform[5], w = it.width || it.str.length * 4;
-      let row = rows.find((r) => Math.abs(r.y - y) < 3);
-      if (!row) { row = { y, parts: [] }; rows.push(row); }
-      row.parts.push({ x, w, s: it.str, h: Math.abs(it.transform[0]) || it.height || 10 });
+      const h = Math.abs(it.transform[3]) || Math.abs(it.transform[0]) || it.height || 10;
+      items.push({ x: it.transform[4], y: it.transform[5], w: it.width || it.str.length * h * 0.5, h, s: it.str });
     }
-    rows.sort((a, b) => b.y - a.y);
-    for (const r of rows) {
-      r.parts.sort((a, b) => a.x - b.x);
-      let line = "", end = null;
-      for (const pt of r.parts) {
-        // a gap wider than ~half the font size is a table column break, not a word space
-        if (end !== null) { const gap = pt.x - end; line += gap > Math.max(4, pt.h * 0.55) ? "   " : gap > 0.8 ? " " : /\s$/.test(line) || /^\s/.test(pt.s) ? "" : ""; }
-        line += pt.s; end = pt.x + pt.w;
-      }
-      out.push(line);
-    }
-    out.push("");
+    pages.push({ height: vp.height, items });
   }
-  return out.join("\n");
+  return pages;
 }
 
 function sheetRows(buf, name) {
@@ -100,26 +96,26 @@ export async function readBuffer(buf, name, type, hintKind, onStatus = () => {})
   if (e === "pdf" || type === "application/pdf") {
     if (useAI) {
       onStatus("AI is reading the PDF…");
-      try { return [{ doc: await aiExtract({ kind: "pdf", base64: bufToB64(buf), hintKind }), source, warnings: [] }]; }
+      try { return [{ doc: aiDoc(await aiExtract({ kind: "pdf", base64: bufToB64(buf), hintKind })), source, warnings: [] }]; }
       catch (err) { onStatus("AI failed, using built-in reader: " + err.message); }
     }
-    onStatus("Reading PDF text…");
-    const text = await pdfToText(buf.slice(0));
-    if (text.replace(/\s/g, "").length < 30)
-      return [{ doc: parseText("", hintKind), source, warnings: ["This PDF looks scanned (no text layer). Turn on AI reading in Settings, or type the details in."] }];
-    return [await fromText(text, hintKind, source, onStatus)];
+    onStatus("Reading PDF layout…");
+    const pages = await pdfPages(buf.slice(0));
+    const lines = buildLines(pages);
+    if (lines.reduce((n, l) => n + l.segs.reduce((m, sg) => m + sg.t.length, 0), 0) < 30)
+      return [{ doc: emptyDoc(hintKind), source, warnings: ["This PDF looks scanned (no text layer). Turn on AI reading in Settings, or type the details in."] }];
+    return [withWarnings(smartParse({ lines }, hintKind, readCtx), source)];
   }
   if (["xlsx", "xls", "xlsm", "ods", "csv"].includes(e)) {
     onStatus("Reading spreadsheet…");
     const rows = sheetRows(buf, name);
-    const doc = parseRows(rows, hintKind);
-    return [{ doc, source, warnings: doc.items.length ? [] : ["No item table found — please check the items below."] }];
+    return [withWarnings(smartParse({ rows }, hintKind, readCtx), source)];
   }
   if (/^image\//.test(type) || ["png", "jpg", "jpeg", "webp", "gif"].includes(e)) {
-    if (!useAI) return [{ doc: parseText("", hintKind), source, warnings: ["Images need AI reading (Settings → AI reader). You can also type the details in."] }];
+    if (!useAI) return [{ doc: emptyDoc(hintKind), source, warnings: ["Images need AI reading (Settings → AI reader). You can also type the details in."] }];
     onStatus("AI is reading the image…");
     const mt = type || (e === "jpg" ? "image/jpeg" : "image/" + e);
-    return [{ doc: await aiExtract({ kind: "image", base64: bufToB64(buf), mediaType: mt, hintKind }), source, warnings: [] }];
+    return [{ doc: aiDoc(await aiExtract({ kind: "image", base64: bufToB64(buf), mediaType: mt, hintKind })), source, warnings: [] }];
   }
   // txt, html, anything else: treat as text
   let text = new TextDecoder().decode(buf);
@@ -130,11 +126,17 @@ export async function readBuffer(buf, name, type, hintKind, onStatus = () => {})
 export async function fromText(text, hintKind, source = { type: "text", name: "Pasted text" }, onStatus = () => {}) {
   if (aiEnabled() && text.trim().length > 20) {
     onStatus("AI is reading the text…");
-    try { const doc = await aiExtract({ kind: "text", text, hintKind }); doc.rawText = text; return { doc, source, warnings: [] }; }
+    try { const doc = aiDoc(await aiExtract({ kind: "text", text, hintKind })); doc.rawText = text; return { doc, source, warnings: [] }; }
     catch (err) { onStatus("AI failed, using built-in reader: " + err.message); }
   }
-  const doc = parseText(text, hintKind);
+  return withWarnings(smartParse({ text }, hintKind, readCtx), source);
+}
+
+function withWarnings(doc, source) {
   const warnings = [];
   if (!doc.items.length) warnings.push("No items recognised — please add them in the table.");
+  const flagged = doc.items.filter((i) => (i.flags || []).some((f) => !/worked out/.test(f))).length;
+  if (flagged) warnings.push(`${flagged} item${flagged > 1 ? "s need" : " needs"} a look — see the highlighted rows.`);
+  warnings.push(...(doc.flags || []));
   return { doc, source, warnings };
 }

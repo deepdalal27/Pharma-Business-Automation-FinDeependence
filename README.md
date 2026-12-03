@@ -43,14 +43,41 @@ passphrase, so the public repo only holds ciphertext. Devices sync every ~45 sec
 
 ## Reading documents
 
-- Built-in reader (offline, free): text PDFs, Excel/CSV, emails, text. Every extracted figure is editable before saving.
+- Built-in reader (offline, free): text PDFs, Excel/CSV, emails, text. It reads by **layout**, not flat text:
+  - **Positions.** It uses the position of every word on the page.
+  - **Item tables.** Values are mapped to the column under each heading. Price conditions are never read as items: *Basic Price*, *State/Central GST*, *IGST*, *Schedule Qty/Date*, *Sub Total*.
+  - **Label/value forms.** Buyer-portal layouts (Vend-X/Ariba style) are read as label/value grids, including values centred beside a multi-line label.
+  - **Address boxes.** *Vendor*, *Bill to* and *Ship to* blocks are read separately.
+  - **Boilerplate.** The general “Terms and conditions” pages are ignored.
+- Every item is **validated**:
+  - Grade is split from the name: “#Ph.Eur, BP & IP” → grade.
+  - A unit is split from the quantity.
+  - It checks qty × rate = amount, and repairs swapped or misplaced figures.
+  - Anything doubtful is highlighted in the preview and in the editor before you save.
+- Optional **AI reader** (Settings): scanned PDFs, photos and unusual layouts via the Claude API. The API key is kept
+  only on that device. AI results go through the same validation.
+
+## Printed Quotation and Sales Order
+
+Fill in *Settings → Company profile* first: name, address, GSTIN, contact and the terms pages. If it is empty, it is filled from the *Vendor* box of the first PO you upload.
+
+- **Quotation PDF**: buyer-portal layout.
+  - Summarized details.
+  - Quotation No., RFQ Ref. No., Date of RFQ, Validity, Delivery State, Destination and Price Basis.
+  - Per item: HSN, Item Code, Required Quantity, Basic Price, GST Transition Type, GST %, Total Cost per unit and Payment Terms.
+- **Sales Order PDF**: the customer's PO layout, mirrored.
+  - Letterhead and Customer / Bill to / Ship to boxes.
+  - Payment Terms, Inco Terms, Currency, Mode of Dispatch, SO No., Customer PO No., PO Date and RFQ No.
+  - A conditions table: Basic Price, then CGST + SGST within the state or IGST between states (worked out from the GSTIN state codes).
+  - Schedule, Sub Total, total amount in words (lakh/crore), and a terms page.
 - Optional **AI reader** (Settings): scanned PDFs, photos and unusual layouts via the Claude API. The API key is kept
   only on that device.
 
 ## Development
 
-Static site, no build step: `index.html`, `css/`, `js/` (`reconcile.js` engine, `parse.js` extraction, `extract.js`
-file readers, `store.js` storage/sync, `ai.js`, `app.js` UI). Vendored pdf.js and SheetJS in `vendor/`.
+Static site, no build step: `index.html`, `css/`, `js/` (`reconcile.js` engine, `layout.js` positional reader and
+validation, `parse.js` extraction entry point, `extract.js` file readers, `print.js` quotation/SO layouts, `store.js`
+storage/sync, `ai.js`, `app.js` UI). Vendored pdf.js and SheetJS in `vendor/`.
 
 ```bash
 npm test
