@@ -1,6 +1,7 @@
 name: Test & deploy Pharma Order Desk
 
-# Runs the reconciliation tests, then publishes the static app to GitHub Pages on every push to main.
+# Runs the reconciliation tests, then publishes the static app to the gh-pages branch
+# (GitHub Pages serves that branch) on every push to main.
 on:
   push:
     branches: [main]
@@ -8,12 +9,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 
 concurrency:
-  group: pages-${{ github.ref }}
+  group: deploy-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,31 +25,21 @@ jobs:
           node-version: 22
       - run: npm test
 
-  build:
+  publish:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Assemble site
+      - name: Publish site to gh-pages
         run: |
-          mkdir _site
-          cp -r index.html css js assets vendor samples _site/
-          touch _site/.nojekyll
-          du -sh _site
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+          mkdir -p "$RUNNER_TEMP/site"
+          cp -r index.html css js assets vendor samples "$RUNNER_TEMP/site/"
+          touch "$RUNNER_TEMP/site/.nojekyll"
+          cd "$RUNNER_TEMP/site"
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Publish ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
