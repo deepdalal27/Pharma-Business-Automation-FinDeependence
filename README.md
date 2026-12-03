@@ -1,6 +1,6 @@
 # Pharma Order Desk · FinDeependence
 
-**Live app:** https://deepdalal27.github.io/pharma-business-automation-findeependence/
+**Live app:** https://deepdalal27.github.io/Pharma-Business-Automation-FinDeependence/
 
 Stage-wise reconciliation for the pharma order cycle:
 
