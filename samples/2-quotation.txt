@@ -1,0 +1,19 @@
+QUOTATION
+Quotation No: FD/Q/2026/0457
+Quotation Date: 03/12/2026
+To: Sunrise Healthcare Pvt Ltd
+Your RFQ: SHC/RFQ/2026/118
+
+Description | Grade | Qty | Unit | Rate (INR) | Amount (INR)
+Paracetamol 500mg | IP | 2000 | kg | 450 | 900000
+Amoxicillin Trihydrate | BP | 500 | kg | 1850 | 925000
+Metformin Hydrochloride | USP | 1000 | kg | 380 | 380000
+Total | | | | | 2205000
+
+Payment terms: 30 days from invoice
+Delivery: within 3 weeks of PO
+Shipment: Ex-works Ahmedabad
+Taxes: GST 12% extra
+Shelf life: minimum 80% remaining at dispatch
+Documents required: COA, MSDS with each batch
+Validity: 15 days

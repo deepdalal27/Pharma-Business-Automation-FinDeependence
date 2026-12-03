@@ -1,0 +1,16 @@
+SALES ORDER
+SO No: FD/SO/2026/0212
+SO Date: 11/12/2026
+Customer: Sunrise Healthcare Pvt Ltd
+Customer PO No: SHC/PO/2026/0931
+
+Description | Grade | Qty | Unit | Rate | Amount
+Paracetamol 500mg | IP | 2000 | kg | 440 | 880000
+Amoxicillin Trihydrate | BP | 600 | kg | 1850 | 1110000
+Metformin Hydrochloride | BP | 1000 | kg | 385 | 385000
+
+Payment terms: 45 days from invoice
+Delivery: within 3 weeks of PO
+Shipment: Ex-works Ahmedabad
+Taxes: GST 12% extra
+Shelf life: minimum 80% remaining at dispatch

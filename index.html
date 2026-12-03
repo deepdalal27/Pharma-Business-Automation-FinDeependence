@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pharma Order Desk</title>
+<meta name="description" content="RFQ → Quotation → Purchase Order → Sales Order reconciliation with 3-level checker sign-off. FinDeependence.">
+<meta name="theme-color" content="#0E2740">
+<link rel="icon" href="assets/logo_circle.png">
+<link rel="apple-touch-icon" href="assets/logo_circle.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap">
+<link rel="stylesheet" href="css/app.css">
+<script>try{var t=localStorage.getItem("pod.theme");if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+</head>
+<body>
+<header class="bar">
+  <div class="wrap">
+    <a class="brand" href="#/">
+      <img src="assets/logo_circle.png" alt="">
+      <div>
+        <div class="tag">FinDeependence</div>
+        <h1>Pharma Order Desk</h1>
+        <div class="by">CA Deep Dalal · Chartered Accountant · Fund Manager</div>
+      </div>
+    </a>
+    <nav class="tabs" id="tabs" aria-label="Sections">
+      <a href="#/" data-r="dash">Dashboard</a>
+      <a href="#/add" data-r="add">Add documents</a>
+      <a href="#/deals" data-r="deals">All deals</a>
+      <a href="#/settings" data-r="settings">Settings</a>
+      <a href="#/help" data-r="help">How it works</a>
+    </nav>
+    <div class="hdr-tools">
+      <button class="sync" id="sync" title="Team sync status">Local</button>
+      <select id="me" aria-label="Who is using this device" title="Who is using this device"></select>
+      <button id="theme" title="Light / dark" aria-label="Toggle light or dark theme">☾</button>
+    </div>
+  </div>
+</header>
+<main class="wrap" id="main"></main>
+<footer class="foot">FinDeependence · Pharma Order Desk — RFQ → Quotation → PO → Sales Order reconciliation</footer>
+<div id="modal"></div>
+<div class="toast-box" id="toasts" aria-live="polite"></div>
+<input type="file" id="filepick" multiple hidden accept=".pdf,.xlsx,.xls,.xlsm,.ods,.csv,.txt,.eml,.html,.htm,.png,.jpg,.jpeg,.webp">
+<script src="vendor/xlsx/xlsx.full.min.js" defer></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
