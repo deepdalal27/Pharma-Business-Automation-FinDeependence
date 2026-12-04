@@ -80,19 +80,7 @@ export async function readBuffer(buf, name, type, hintKind, onStatus = () => {})
   const e = ext(name);
   const source = { type: e || type || "file", name };
   const useAI = aiEnabled();
-  if (e === "eml") {
-    const mail = parseEml(new TextDecoder().decode(buf));
-    const results = [];
-    const bodyText = `Subject: ${mail.subject}\nFrom: ${mail.from}\n\n${mail.text || ""}`;
-    for (const a of mail.attachments) {
-      if (!a.base64) continue;
-      onStatus(`Reading attachment ${a.name}…`);
-      try { results.push(...(await readBuffer(b64ToBuf(a.base64), a.name, a.type, hintKind, onStatus))); } catch (err) { console.warn(err); }
-    }
-    const bodyDoc = await fromText(bodyText, hintKind, { type: "email", name: mail.subject || name }, onStatus);
-    if (!results.length || bodyDoc.doc.items.length) results.unshift(bodyDoc);
-    return results;
-  }
+  if (e === "eml") return readMail(parseEml(new TextDecoder().decode(buf)), hintKind, onStatus, name);
   if (e === "pdf" || type === "application/pdf") {
     if (useAI) {
       onStatus("AI is reading the PDF…");
@@ -121,6 +109,24 @@ export async function readBuffer(buf, name, type, hintKind, onStatus = () => {})
   let text = new TextDecoder().decode(buf);
   if (e === "html" || e === "htm") text = text.replace(/<(br|\/p|\/tr|\/div|\/li)[^>]*>/gi, "\n").replace(/<\/t[dh]>/gi, "  |  ").replace(/<[^>]+>/g, "");
   return [await fromText(text, hintKind, source, onStatus)];
+}
+
+/**
+ * One email → documents: each attachment is read on its own; the body is read too and kept when it holds items
+ * (an RFQ typed in the mail) or when there is no readable attachment.
+ * @param {{subject, from, text, attachments: Array<{name, type, base64}>}} mail
+ */
+export async function readMail(mail, hintKind, onStatus = () => {}, name = "") {
+  const results = [];
+  const bodyText = `Subject: ${mail.subject || ""}\nFrom: ${mail.from || ""}\n\n${mail.text || ""}`;
+  for (const a of mail.attachments || []) {
+    if (!a.base64) continue;
+    onStatus(`Reading attachment ${a.name}…`);
+    try { results.push(...(await readBuffer(b64ToBuf(a.base64), a.name, a.type, hintKind, onStatus))); } catch (err) { console.warn(err); }
+  }
+  const bodyDoc = await fromText(bodyText, hintKind, { type: "email", name: mail.subject || name || "Email" }, onStatus);
+  if (!results.length || bodyDoc.doc.items.length) results.unshift(bodyDoc);
+  return results;
 }
 
 export async function fromText(text, hintKind, source = { type: "text", name: "Pasted text" }, onStatus = () => {}) {
