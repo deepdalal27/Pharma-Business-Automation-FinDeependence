@@ -402,13 +402,18 @@ export function refMatch(a, b) {
   return x.includes(y) || y.includes(x);
 }
 
-const PARTY_STOP = new Set(["ltd", "limited", "pvt", "private", "the", "m", "s", "co", "company", "inc", "llp", "india", "rm", "pm"]);
-/** "INTAS_RM" (portal account) and "Intas Pharmaceuticals Limited" are the same customer. */
+const PARTY_STOP = new Set(["ltd", "limited", "pvt", "private", "the", "m", "s", "co", "company", "inc", "llp", "india", "rm", "pm", "demo", "and"]);
+/** "INTAS_RM" (portal account) and "Intas Pharmaceuticals Limited" are the same customer; "Beta Pharma Pvt Ltd" and
+ *  "Sunrise Healthcare Pvt Ltd" are not (legal suffixes such as Pvt / Ltd never count as a match). */
 export function samePartyName(a, b) {
-  if (normText(a) === normText(b) || nameSimilarity(a, b) >= 0.34) return true;
-  const sig = (s) => normText(String(s).replace(/_/g, " ")).split(" ").filter((w) => w.length > 2 && !PARTY_STOP.has(w));
+  if (normText(a) === normText(b)) return true;
+  const sig = (s) => normText(String(s).replace(/_/g, " ")).split(" ").filter((w) => w.length > 1 && !PARTY_STOP.has(w));
   const A = sig(a), B = sig(b);
-  return !!(A[0] && B[0] && (A[0] === B[0] || (A[0].length > 4 && levenshtein(A[0], B[0]) <= 1)));
+  if (!A.length || !B.length) return false;
+  if (A[0] === B[0] || (A[0].length > 4 && B[0].length > 4 && levenshtein(A[0], B[0]) <= 1)) return true;
+  const SB = new Set(B);
+  const common = [...new Set(A)].filter((w) => SB.has(w)).length;
+  return (2 * common) / (new Set(A).size + SB.size) >= 0.5;
 }
 
 // A short fingerprint of both documents; a sign-off is only valid for the exact documents it was given on.

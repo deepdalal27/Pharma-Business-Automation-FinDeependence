@@ -73,10 +73,41 @@ Fill in *Settings → Company profile* first: name, address, GSTIN, contact and 
 - Optional **AI reader** (Settings): scanned PDFs, photos and unusual layouts via the Claude API. The API key is kept
   only on that device.
 
+## Outstanding receivables and payment reminders
+
+The **Outstanding** tab shows how much is due to you, from whom and for how long:
+
+- Totals: outstanding, overdue, falling due in 7 days, and the number of parties with dues.
+- Ageing: not yet due, 1–30, 31–60, 61–90 and over 90 days.
+- A party-wise table. Click a party to see its invoices, record payments (part or full), write off a balance, and keep its email and CC addresses.
+
+**Ways to add invoices:**
+
+- **Add to outstanding** on a Sales Order. The amount (with GST) and the credit days come from the SO's payment terms.
+- **+ Add invoice**, by hand.
+- **Import Excel / CSV**, for example Tally's *Bills Receivable* report. Re-importing updates balances. Tick *complete list* to mark invoices missing from the file as paid.
+
+**Payment reminders.** The tone follows how late the payment is: courtesy, gentle, firm, then final. The invoices are listed in a table, and the message can be edited before sending. The reminder date is logged for each party. *Remind all overdue* sends one email to each overdue party.
+
+### Sending email — free
+
+- **Without setup:** a reminder opens ready-written in Gmail, Yahoo Mail or your mail app, and you press Send.
+- **Direct sending from the app:** set it up once in *Settings → Email sending*. It uses a small Google Apps Script that runs inside your own Gmail account. There is no paid service and no server.
+  1. Sign in to the Gmail account you send from and open https://script.google.com → **New project**.
+  2. In the app, press **Copy script code**. Paste it over the editor contents and save.
+  3. **Deploy → New deployment → Web app**. Set *Execute as: Me* and *Who has access: Anyone*. Authorise when asked, then copy the web app URL.
+  4. Paste the URL into the app and press **Connect & test**. The sending addresses found in that Gmail are listed.
+  5. **To send from a Yahoo (or other) address as well:**
+     - In Gmail, go to *Settings → Accounts → Send mail as → Add another email address*.
+     - Use SMTP server `smtp.mail.yahoo.com`, port 465 (SSL), and a Yahoo **app password** (Yahoo → Account security → Generate app password).
+     - Press **Connect & test** again, and the Yahoo address appears in the *From* list.
+
+Gmail allows about 100 such emails a day on a free account. The secret key in the script stops anyone else from using your web app URL. The URL and key stay on your device, or in the encrypted team workspace. They are never in the repository.
+
 ## Development
 
 Static site, no build step: `index.html`, `css/`, `js/` (`reconcile.js` engine, `layout.js` positional reader and
-validation, `parse.js` extraction entry point, `extract.js` file readers, `print.js` quotation/SO layouts, `store.js`
+validation, `parse.js` extraction entry point, `extract.js` file readers, `print.js` quotation/SO layouts, `outstanding.js` receivables and reminder wording, `mailer.js` Apps Script sender, `store.js`
 storage/sync, `ai.js`, `app.js` UI). Vendored pdf.js and SheetJS in `vendor/`.
 
 ```bash

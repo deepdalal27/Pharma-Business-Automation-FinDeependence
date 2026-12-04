@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS = {
   checkers: ["Checker 1", "Checker 2", "Checker 3"],
   // our letterhead for printed quotations / sales orders: name, address, gstin, pan, phone, email, contact, quoteTnc, soTnc
   profile: {},
+  // free direct email sending through the user's own Google Apps Script: { url, secret, senders: [{email}], fromName, cc }
+  mail: {},
   updatedAt: 0,
 };
 
@@ -23,6 +25,9 @@ function save(key, v) {
 export const state = load(LS_STATE, null) || { deals: {}, tombstones: {}, settings: { ...DEFAULT_SETTINGS } };
 state.settings = { ...DEFAULT_SETTINGS, ...state.settings };
 state.tombstones = state.tombstones || {};
+// outstanding receivables: bills (invoices with payments and reminder history) and the party contact master
+state.bills = state.bills || {};
+state.parties = state.parties || {};
 
 export const device = load(LS_DEVICE, null) || { me: "", sync: null, seen: {}, notified: {} };
 device.seen = device.seen || {};
@@ -54,6 +59,10 @@ export function newDeal(customer = "") {
   state.deals[d.id] = d;
   return d;
 }
+export function deleteRecord(col, id) {
+  delete state[col][id];
+  state.tombstones[col + ":" + id] = Date.now();
+}
 export function deleteDeal(id) {
   delete state.deals[id];
   state.tombstones[id] = Date.now();
@@ -73,6 +82,16 @@ export function merge(remote) {
     if (!ld || (rd.updatedAt || 0) > (ld.updatedAt || 0)) { state.deals[id] = rd; changed = true; }
   }
   for (const id of Object.keys(state.deals)) if (tomb[id] && tomb[id] >= (state.deals[id].updatedAt || 0)) { delete state.deals[id]; changed = true; }
+  // bills and parties: newest copy of each record wins, deletions travel as tombstones
+  for (const col of ["bills", "parties"]) {
+    state[col] = state[col] || {};
+    for (const [id, rd] of Object.entries(remote[col] || {})) {
+      if (tomb[col + ":" + id] && tomb[col + ":" + id] >= (rd.updatedAt || 0)) continue;
+      const ld = state[col][id];
+      if (!ld || (rd.updatedAt || 0) > (ld.updatedAt || 0)) { state[col][id] = rd; changed = true; }
+    }
+    for (const id of Object.keys(state[col])) if (tomb[col + ":" + id] && tomb[col + ":" + id] >= (state[col][id].updatedAt || 0)) { delete state[col][id]; changed = true; }
+  }
   if (remote.settings && (remote.settings.updatedAt || 0) > (state.settings.updatedAt || 0)) { state.settings = { ...DEFAULT_SETTINGS, ...remote.settings }; changed = true; }
   return changed;
 }
@@ -144,7 +163,7 @@ async function pullRemote() {
 
 async function pushRemote(sha) {
   const s = device.sync;
-  const payload = { deals: state.deals, tombstones: state.tombstones, settings: state.settings, savedAt: Date.now() };
+  const payload = { deals: state.deals, tombstones: state.tombstones, settings: state.settings, bills: state.bills, parties: state.parties, savedAt: Date.now() };
   const text = await encrypt(payload, s.passphrase);
   const r = await gh(`/contents/${s.path}`, {
     method: "PUT",
@@ -156,7 +175,8 @@ async function pushRemote(sha) {
 }
 
 let syncing = false, again = false, timer = null, lastPushedHash = "";
-const hashState = () => { const s = JSON.stringify([state.deals, state.tombstones, state.settings]); let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h + ":" + s.length; };
+const shared = (o) => [o.deals, o.tombstones, o.settings, o.bills || {}, o.parties || {}];
+const hashState = () => { const s = JSON.stringify(shared(state)); let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h + ":" + s.length; };
 
 export function syncConfigured() { const s = device.sync; return !!(s && s.repo && s.token && s.passphrase && s.branch && s.path); }
 
@@ -177,7 +197,7 @@ export async function syncNow() {
       const { sha, data } = await pullRemote();
       const before = hashState();
       if (data && merge(data)) { save(LS_STATE, state); emit("remote"); }
-      const remoteSame = data && hashState() === before && JSON.stringify([data.deals, data.tombstones, data.settings]) === JSON.stringify([state.deals, state.tombstones, state.settings]);
+      const remoteSame = data && hashState() === before && JSON.stringify(shared(data)) === JSON.stringify(shared(state));
       if (remoteSame) { lastPushedHash = hashState(); break; }
       if (await pushRemote(sha)) { lastPushedHash = hashState(); break; }
     }
@@ -217,7 +237,7 @@ export function acceptInvite() {
 }
 
 export function exportBackup() {
-  return JSON.stringify({ app: "pharma-order-desk", exportedAt: new Date().toISOString(), deals: state.deals, tombstones: state.tombstones, settings: state.settings }, null, 1);
+  return JSON.stringify({ app: "pharma-order-desk", exportedAt: new Date().toISOString(), deals: state.deals, tombstones: state.tombstones, settings: state.settings, bills: state.bills, parties: state.parties }, null, 1);
 }
 export function importBackup(text) {
   const o = JSON.parse(text);
