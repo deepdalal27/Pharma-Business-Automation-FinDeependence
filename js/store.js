@@ -2,6 +2,8 @@
 // opens the team link sees the same deals. The synced file is AES-GCM encrypted with the team passphrase,
 // so the public repository only ever holds ciphertext.
 
+import { encrypt, decrypt, b64, unb64 } from "./cryptobox.js";
+
 const LS_STATE = "pod.state.v1";
 const LS_DEVICE = "pod.device.v1";
 
@@ -28,6 +30,8 @@ state.tombstones = state.tombstones || {};
 // outstanding receivables: bills (invoices with payments and reminder history) and the party contact master
 state.bills = state.bills || {};
 state.parties = state.parties || {};
+// emails read from the Gmail / Yahoo inboxes: what was found in each and where it was filed
+state.inbox = state.inbox || {};
 
 export const device = load(LS_DEVICE, null) || { me: "", sync: null, seen: {}, notified: {} };
 device.seen = device.seen || {};
@@ -83,7 +87,7 @@ export function merge(remote) {
   }
   for (const id of Object.keys(state.deals)) if (tomb[id] && tomb[id] >= (state.deals[id].updatedAt || 0)) { delete state.deals[id]; changed = true; }
   // bills and parties: newest copy of each record wins, deletions travel as tombstones
-  for (const col of ["bills", "parties"]) {
+  for (const col of ["bills", "parties", "inbox"]) {
     state[col] = state[col] || {};
     for (const [id, rd] of Object.entries(remote[col] || {})) {
       if (tomb[col + ":" + id] && tomb[col + ":" + id] >= (rd.updatedAt || 0)) continue;
@@ -99,25 +103,7 @@ export function merge(remote) {
 /* ---------------- crypto ---------------- */
 
 const enc = new TextEncoder(), dec = new TextDecoder();
-const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
-const unb64 = (s) => Uint8Array.from(atob(s.replace(/\s/g, "")), (c) => c.charCodeAt(0));
-
-async function keyFrom(pass, salt) {
-  const base = await crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: 150000, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-}
-export async function encrypt(obj, pass) {
-  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await keyFrom(pass, salt);
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(JSON.stringify(obj))));
-  return JSON.stringify({ app: "pharma-order-desk", v: 1, salt: b64(salt), iv: b64(iv), data: b64(ct) });
-}
-export async function decrypt(text, pass) {
-  const o = JSON.parse(text);
-  const key = await keyFrom(pass, unb64(o.salt));
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(o.iv) }, key, unb64(o.data));
-  return JSON.parse(dec.decode(pt));
-}
+export { encrypt, decrypt };
 
 /* ---------------- GitHub sync ---------------- */
 
@@ -163,7 +149,7 @@ async function pullRemote() {
 
 async function pushRemote(sha) {
   const s = device.sync;
-  const payload = { deals: state.deals, tombstones: state.tombstones, settings: state.settings, bills: state.bills, parties: state.parties, savedAt: Date.now() };
+  const payload = { deals: state.deals, tombstones: state.tombstones, settings: state.settings, bills: state.bills, parties: state.parties, inbox: state.inbox, savedAt: Date.now() };
   const text = await encrypt(payload, s.passphrase);
   const r = await gh(`/contents/${s.path}`, {
     method: "PUT",
@@ -175,7 +161,7 @@ async function pushRemote(sha) {
 }
 
 let syncing = false, again = false, timer = null, lastPushedHash = "";
-const shared = (o) => [o.deals, o.tombstones, o.settings, o.bills || {}, o.parties || {}];
+const shared = (o) => [o.deals, o.tombstones, o.settings, o.bills || {}, o.parties || {}, o.inbox || {}];
 const hashState = () => { const s = JSON.stringify(shared(state)); let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h + ":" + s.length; };
 
 export function syncConfigured() { const s = device.sync; return !!(s && s.repo && s.token && s.passphrase && s.branch && s.path); }
@@ -217,6 +203,46 @@ export function startAutoSync() {
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncNow(); });
 }
 
+/* ---------------- Yahoo / IMAP inbox drop (written by the GitHub Action) ---------------- */
+
+// The "Read mail inbox" GitHub Action stores each relevant email as inbox/<id>.enc.json on the data branch,
+// encrypted with the team passphrase. The app picks them up, files them, then deletes the file.
+export async function listInboxFiles() {
+  if (!syncConfigured()) return { files: [], state: null };
+  const s = device.sync;
+  const r = await gh(`/contents/inbox?ref=${encodeURIComponent(s.branch)}`);
+  if (r.status === 404) return { files: [], state: null };
+  if (!r.ok) throw new Error(`GitHub ${r.status}`);
+  const list = await r.json();
+  const files = (Array.isArray(list) ? list : []).filter((f) => f.type === "file" && /\.enc\.json$/.test(f.name));
+  let st = null;
+  if (list.some?.((f) => f.name === "state.json")) {
+    try { const m = await (await gh(`/contents/inbox/state.json?ref=${encodeURIComponent(s.branch)}`)).json(); st = JSON.parse(dec.decode(unb64(m.content))); } catch { /* ignore */ }
+  }
+  return { files, state: st };
+}
+export async function readInboxFile(f) {
+  const b = await gh(`/git/blobs/${f.sha}`);
+  if (!b.ok) throw new Error(`GitHub ${b.status}`);
+  const text = dec.decode(unb64((await b.json()).content));
+  try { return await decrypt(text, device.sync.passphrase); }
+  catch { throw new Error("An email in the inbox could not be unlocked — the WORKSPACE_PASSPHRASE secret must be the team passphrase"); }
+}
+export async function deleteInboxFile(f) {
+  const s = device.sync;
+  const r = await gh(`/contents/${f.path}`, { method: "DELETE", body: JSON.stringify({ message: "Inbox item read", sha: f.sha, branch: s.branch }) });
+  return r.ok || r.status === 404 || r.status === 409;
+}
+/** Start the inbox-reading GitHub Action now (the token needs Actions: Read and write). */
+export async function runInboxAction() {
+  if (!syncConfigured()) throw new Error("Connect Team sharing first");
+  const r = await gh(`/actions/workflows/mail-inbox.yml/dispatches`, { method: "POST", body: JSON.stringify({ ref: "main" }) });
+  if (r.status === 204) return true;
+  if (r.status === 403 || r.status === 401) throw new Error("The team token cannot start Actions — give it “Actions: Read and write” (optional; the Action runs by itself every 15 minutes)");
+  if (r.status === 404) throw new Error("The mail-inbox workflow was not found in the repository");
+  throw new Error(`GitHub ${r.status}`);
+}
+
 /* ---------------- team invite link ---------------- */
 
 export function inviteLink() {
@@ -237,7 +263,7 @@ export function acceptInvite() {
 }
 
 export function exportBackup() {
-  return JSON.stringify({ app: "pharma-order-desk", exportedAt: new Date().toISOString(), deals: state.deals, tombstones: state.tombstones, settings: state.settings, bills: state.bills, parties: state.parties }, null, 1);
+  return JSON.stringify({ app: "pharma-order-desk", exportedAt: new Date().toISOString(), deals: state.deals, tombstones: state.tombstones, settings: state.settings, bills: state.bills, parties: state.parties, inbox: state.inbox }, null, 1);
 }
 export function importBackup(text) {
   const o = JSON.parse(text);

@@ -1,0 +1,47 @@
+name: Read mail inbox (Yahoo)
+
+# Every 15 minutes, reads new RFQ / purchase-order emails from the mailbox in the INBOX_EMAIL secret over IMAP and
+# leaves them, encrypted with the team passphrase, on the workspace-data branch for the app to file.
+# Does nothing until the secrets are added (see README → "Reading RFQs and POs from email"). Free on public repos.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mail-inbox
+  cancel-in-progress: false
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      INBOX_EMAIL: ${{ secrets.INBOX_EMAIL }}
+      INBOX_APP_PASSWORD: ${{ secrets.INBOX_APP_PASSWORD }}
+      WORKSPACE_PASSPHRASE: ${{ secrets.WORKSPACE_PASSPHRASE }}
+      INBOX_IMAP_HOST: ${{ secrets.INBOX_IMAP_HOST }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check set-up
+        id: cfg
+        run: |
+          if [ -n "$INBOX_EMAIL" ] && [ -n "$INBOX_APP_PASSWORD" ] && [ -n "$WORKSPACE_PASSPHRASE" ]; then echo "on=1" >> "$GITHUB_OUTPUT";
+          else echo "Inbox reading is not set up yet — add the INBOX_EMAIL, INBOX_APP_PASSWORD and WORKSPACE_PASSPHRASE secrets."; fi
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.on == '1'
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        if: steps.cfg.outputs.on == '1'
+        with:
+          node-version: 22
+      - name: Install mail reader
+        if: steps.cfg.outputs.on == '1'
+        run: npm install --no-save --no-package-lock --no-audit --no-fund imapflow@1.7.8 mailparser@3.14.4
+      - name: Read inbox
+        if: steps.cfg.outputs.on == '1'
+        run: node tools/mail-fetch.mjs

@@ -104,10 +104,46 @@ The **Outstanding** tab shows how much is due to you, from whom and for how long
 
 Gmail allows about 100 such emails a day on a free account. The secret key in the script stops anyone else from using your web app URL. The URL and key stay on your device, or in the encrypted team workspace. They are never in the repository.
 
+## Reading RFQs and POs from email (free)
+
+The app reads new emails in your Gmail and Yahoo mailboxes. It files the RFQs and purchase orders it finds into the right deal, exactly as if you had uploaded them.
+
+- **Which emails are read:** those that look like an RFQ, enquiry, quotation or purchase order, or that carry a PDF, Excel or CSV file. Attachments and the email body are both read.
+- **What happens next:**
+  - A recognised **RFQ or PO with items** is filed automatically. The Dashboard shows "New RFQ by email" or "New PO by email".
+  - Anything unclear waits in **Add documents → From your email** for you to *Check & file* or *Skip*. That covers a quotation, an unknown type, no items read, or a deal that already holds a different PO.
+- **How often:** checks run every 5 minutes while the app is open, or when you press *Check mail now*.
+- **Your mailbox is untouched:** emails are never deleted or marked as read. Gmail threads that were handed over get the label *Order Desk*.
+
+**Gmail.** This uses the same Google Apps Script as email sending, version 2 or later.
+
+1. Press *Copy script code* in *Settings → Email sending*. Paste it over the old code and save.
+2. Go to **Deploy → Manage deployments → ✎ Edit → Version: New version → Deploy**. The URL stays the same.
+3. Press *Connect & test*.
+
+**Yahoo.** Yahoo no longer forwards mail on free accounts, and Gmail has stopped fetching mail from other mailboxes. So the workflow `.github/workflows/mail-inbox.yml` reads the Yahoo inbox over IMAP every 15 minutes. It is free on a public repository.
+
+1. Connect *Team sharing* in the app first.
+2. In Yahoo, generate an **app password**: Account info → Account security → Generate app password.
+3. Add three repository secrets under **Settings → Secrets and variables → Actions**:
+   - `INBOX_EMAIL`: the Yahoo address
+   - `INBOX_APP_PASSWORD`: the app password
+   - `WORKSPACE_PASSPHRASE`: the team passphrase
+4. Under **Actions → Read mail inbox (Yahoo) → Run workflow**, run it once to test.
+
+**How the Yahoo emails reach the app:**
+
+- The workflow saves new relevant emails as `inbox/*.enc.json` on the `workspace-data` branch. They are encrypted with the team passphrase.
+- The app picks them up, files them, and then deletes the files.
+- The address and password live only in GitHub secrets.
+- Any other IMAP mailbox works too. Set `INBOX_IMAP_HOST` if the server can't be worked out from the address.
+
+GitHub pauses scheduled workflows in a repository that has had no activity for 60 days. If that happens, re-enable the workflow in the *Actions* tab. *Run the Yahoo reader now* in Settings starts it on demand, but only if the team token also has **Actions: Read and write**.
+
 ## Development
 
 Static site, no build step: `index.html`, `css/`, `js/` (`reconcile.js` engine, `layout.js` positional reader and
-validation, `parse.js` extraction entry point, `extract.js` file readers, `print.js` quotation/SO layouts, `outstanding.js` receivables and reminder wording, `mailer.js` Apps Script sender, `store.js`
+validation, `parse.js` extraction entry point, `extract.js` file readers, `print.js` quotation/SO layouts, `outstanding.js` receivables and reminder wording, `mailer.js` Apps Script sender and Gmail reader, `inbox.js` email filtering rules, `cryptobox.js` shared encryption, `tools/mail-fetch.mjs` IMAP reader for the GitHub Action, `store.js`
 storage/sync, `ai.js`, `app.js` UI). Vendored pdf.js and SheetJS in `vendor/`.
 
 ```bash
