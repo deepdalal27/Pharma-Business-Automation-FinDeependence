@@ -217,3 +217,14 @@ tr.flag td { background: rgba(196, 120, 0, .08); }
 input.bad { border-color: #C47800 !important; background: rgba(196, 120, 0, .08); }
 :root[data-theme="dark"] .flagtxt { color: #F0B35A; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .flagtxt { color: #F0B35A; } }
+
+/* outstanding */
+.agebar { display: flex; height: 16px; border-radius: 8px; overflow: hidden; background: var(--chip); }
+.agebar span { display: block; min-width: 3px; }
+.agelegend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 12.5px; }
+.agelegend span { display: inline-flex; align-items: center; gap: 6px; }
+.agelegend i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.agelegend b { margin-left: 2px; }
+.setup-steps { margin: 0 0 12px; padding-left: 20px; font-size: 13.5px; }
+.setup-steps li { margin: 5px 0; }
+.setup-steps code { font: 12px var(--mono); background: var(--chip); padding: 1px 5px; border-radius: 4px; }

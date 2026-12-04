@@ -2,10 +2,12 @@
 import { KINDS, KIND_ORDER, STAGES, TERMS, reconcileDeal, docTotal, fmtNum, num, normText, refMatch, samePartyName } from "./reconcile.js";
 import { smartParse } from "./parse.js";
 import { readFile, fromText, setReadContext } from "./extract.js";
-import { printQuotation, printSalesOrder } from "./print.js";
+import { printQuotation, printSalesOrder, lineCalc, gstMode } from "./print.js";
+import * as OS from "./outstanding.js";
+import { sendMail, testMailer, scriptSource, newSecret, mailerReady, SCRIPT_URL_RE } from "./mailer.js";
 import { aiSettings, saveAiSettings, aiEnabled } from "./ai.js";
 import {
-  state, device, persist, persistDevice, onChange, newDeal, deleteDeal, touch, addLog, uid,
+  state, device, persist, persistDevice, onChange, newDeal, deleteDeal, deleteRecord, touch, addLog, uid,
   syncStatus, syncNow, startAutoSync, syncConfigured, inviteLink, acceptInvite, exportBackup, importBackup,
 } from "./store.js";
 
@@ -96,6 +98,9 @@ function renderHeader(route) {
   const n = allAlerts().filter((a) => a.sev === "crit").length;
   const dash = $('#tabs a[data-r="dash"]');
   dash.innerHTML = "Dashboard" + (n ? `<span class="badge">${n}</span>` : "");
+  const od = OS.partySummary(state.bills, state.parties).filter((p) => p.overdue > 0).length;
+  const ot = $('#tabs a[data-r="outstanding"]');
+  if (ot) ot.innerHTML = "Outstanding" + (od ? `<span class="badge">${od}</span>` : "");
   const me = $("#me");
   me.innerHTML = `<option value="">I am… (anyone)</option>` + checkers().map((c, i) => `<option value="${esc(c)}" ${device.me === c ? "selected" : ""}>I am ${esc(c)} (L${i + 1})</option>`).join("");
   const s = $("#sync");
@@ -113,6 +118,8 @@ function viewDash() {
   const mism = alerts.filter((a) => a.sev === "crit" && /mismatch|does not/.test(a.title)).length;
   const pend = alerts.filter((a) => /check pending/.test(a.title)).length;
   const myTurn = device.me ? alerts.filter((a) => a.title.includes(`pending — ${device.me}`)) : [];
+  const ost = OS.totals(state.bills);
+  const odParties = OS.partySummary(state.bills, state.parties).filter((p) => p.overdue > 0).slice(0, 6);
   main.innerHTML = `
   <div class="page-head"><div><h2>Good ${new Date().getHours() < 12 ? "morning" : new Date().getHours() < 17 ? "afternoon" : "evening"}${device.me ? ", " + esc(device.me) : ""}</h2>
   <p>Everything that needs attention, across RFQs, quotations, purchase orders and sales orders.</p></div>
@@ -123,8 +130,13 @@ function viewDash() {
     <a class="tile warn" href="#/deals?f=pending"><div class="lbl">Checks pending</div><div class="v">${pend}</div></a>
     <a class="tile info" href="#/deals"><div class="lbl">Open deals</div><div class="v">${open.length}</div></a>
     <a class="tile ok" href="#/deals?f=closed"><div class="lbl">Completed</div><div class="v">${deals.length - open.length}</div></a>
+    <a class="tile ${ost.overdue ? "crit" : "info"}" href="#/outstanding"><div class="lbl">Outstanding to receive</div><div class="v">${compact(ost.total)}</div>${ost.overdue ? `<div class="muted" style="font-size:12px">${compact(ost.overdue)} overdue</div>` : ""}</a>
   </div>
   ${myTurn.length ? `<div class="banner warn"><h3>Your turn, ${esc(device.me)}: ${myTurn.length} check(s) waiting for you</h3><ul>${myTurn.map((a) => `<li><a href="${a.href}">${esc(a.title)}</a></li>`).join("")}</ul></div>` : ""}
+  ${odParties.length ? `<div class="panel"><div class="panel-head"><div><h3>Payments overdue</h3><div class="sub">Largest overdue amounts first</div></div><a class="small" href="#/outstanding">All outstanding ›</a></div>
+    <div class="alerts">${odParties.map((p) => `<a class="alert crit" href="#/party/${encodeURIComponent(p.key)}" style="text-decoration:none;color:inherit"><span class="pill crit">${p.maxOverdue} days</span>
+      <div class="grow"><div class="t">${esc(p.name)} — ${money(p.overdue)} overdue</div><div class="s">${p.bills.length} invoice(s) · total ${money(p.total)} · last reminder ${p.lastReminder ? when(p.lastReminder) : "never"}</div></div>
+      <button class="small primary" data-act="remind" data-key="${esc(p.key)}">Send reminder</button></a>`).join("")}</div></div>` : ""}
   <div class="drop no-print" id="quickdrop"><strong>Drop an RFQ, quotation, PO or sales order here</strong><span class="muted">PDF · Excel/CSV · email (.eml) · text · image — the app reads it, files it to the right deal and reconciles it</span></div>
   <div style="height:14px"></div>
   <div class="panel"><div class="panel-head"><div><h3>Needs attention</h3><div class="sub">Newest RFQs and mismatches first</div></div>
@@ -205,7 +217,12 @@ function viewDeal(id, focus) {
   <div class="panel"><div class="panel-head"><h3>Activity</h3></div>
   ${(d.log || []).length ? `<div class="tbl-wrap"><table><tbody>${d.log.slice(0, 40).map((l) => `<tr><td class="muted" style="white-space:nowrap">${when(l.at)}</td><td>${esc(l.who || "—")}</td><td>${esc(l.text)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="muted">No activity yet.</div>`}</div>`;
   $("#cust").addEventListener("change", (e) => { d.customer = e.target.value.trim(); touch(d); persist(); });
-  $("#email").addEventListener("change", (e) => { d.email = e.target.value.trim(); touch(d); persist(); });
+  $("#email").addEventListener("change", (e) => {
+    d.email = e.target.value.trim(); touch(d);
+    const k = OS.partyKey(dealName(d)), em = OS.splitEmails(d.email);
+    if (em.length && !(state.parties[k]?.emails || []).length) saveParty(k, { name: dealName(d), emails: em });
+    persist();
+  });
   if (focus) setTimeout(() => document.getElementById("stage-" + focus)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
 }
 
@@ -224,8 +241,9 @@ function docCard(d, k) {
     <span>Source</span><span title="${esc(doc.source?.name || "")}">${esc(doc.source?.name || "typed in")}</span></div>
     <div class="acts"><button class="small primary" data-act="edit" data-id="${d.id}" data-kind="${k}">Open / edit</button>
     ${k === "quotation" ? `<button class="small" data-act="mailquote" data-id="${d.id}">Email</button><button class="small" data-act="printdoc" data-id="${d.id}" data-kind="quotation">PDF</button>` : ""}
-    ${k === "so" ? `<button class="small" data-act="printdoc" data-id="${d.id}" data-kind="so">PDF</button>` : ""}
+    ${k === "so" ? `<button class="small" data-act="printdoc" data-id="${d.id}" data-kind="so">PDF</button><button class="small" data-act="billfromso" data-id="${d.id}">Add to outstanding</button>` : ""}
     <button class="small" data-act="upload" data-id="${d.id}" data-kind="${k}">Replace</button></div>
+    ${k === "so" ? dealBills(d).map((b) => `<a class="muted" style="font-size:12.5px;display:block" href="#/party/${encodeURIComponent(b.partyKey)}">Invoice ${esc(b.invoiceNo || "—")} · ${OS.isOpen(b) ? `balance ${money(OS.balance(b))} · due ${OS.showDate(b.dueDate)}` : "received ✓"}</a>`).join("") : ""}
     ${k === "quotation" ? `<label class="chk" style="font-size:12.5px;display:flex;gap:6px"><input type="checkbox" data-act="sent" data-id="${d.id}" ${d.flags?.quoteSent ? "checked" : ""}> Sent to customer${d.flags?.quoteSent ? " · " + when(d.flags.quoteSent) : ""}</label>` : ""}
   </div>`;
 }
@@ -532,6 +550,399 @@ function mailQuote(d) {
   if (!d.flags?.quoteSent) { d.flags = { ...(d.flags || {}), quoteSent: Date.now() }; addLog(d, "Quotation emailed to customer"); touch(d); persist(); }
 }
 
+/* ---------------- outstanding receivables ---------------- */
+const mailCfg = () => state.settings.mail || {};
+const ourCompany = () => profile().name || (/^your company/i.test(state.settings.company) ? "" : state.settings.company);
+const money = (v, cur = "INR") => OS.rupees(v, cur);
+const compact = (v) => (v >= 1e7 ? `₹${(v / 1e7).toFixed(2)} Cr` : v >= 1e5 ? `₹${(v / 1e5).toFixed(2)} L` : `₹${Math.round(v).toLocaleString("en-IN")}`);
+const odLabel = (d) => (d > 0 ? `<span class="pill crit">${d} days overdue</span>` : d === 0 ? `<span class="pill warn">Due today</span>` : `<span class="pill">Due in ${-d} days</span>`);
+const keyUrl = (k) => encodeURIComponent(k);
+
+// Email addresses for a party: the party master first, then any deal of that customer.
+function partyEmails(key, name) {
+  const pm = state.parties[key];
+  if (pm?.emails?.length) return pm.emails;
+  const d = Object.values(state.deals).find((x) => x.email && (OS.partyKey(dealName(x)) === key || (name && samePartyName(dealName(x), name))));
+  return d ? OS.splitEmails(d.email) : [];
+}
+function saveParty(key, patch) {
+  const cur = state.parties[key] || { key, name: patch.name || key, emails: [] };
+  state.parties[key] = { ...cur, ...patch, key, updatedAt: Date.now() };
+}
+
+function viewOutstanding(query) {
+  const f = new URLSearchParams(query).get("f") || "";
+  const t = OS.totals(state.bills);
+  let list = OS.partySummary(state.bills, state.parties);
+  list.forEach((p) => { if (!p.emails.length) p.emails = partyEmails(p.key, p.name); });
+  if (f === "overdue") list = list.filter((p) => p.overdue > 0);
+  const ready = mailerReady(mailCfg());
+  const totalAll = Object.values(t.buckets).reduce((a, b) => a + b, 0) || 1;
+  const BCOL = { notdue: "var(--ok)", b30: "var(--pen)", b60: "var(--warn)", b90: "#D9480F", b90p: "var(--crit)" };
+  main.innerHTML = `
+  <div class="page-head"><div><h2>Outstanding receivables</h2><p>How much is due, from whom and since when. Payment reminders go out by email straight from here.</p></div>
+  <div class="row"><button data-act="billadd">+ Add invoice</button><button data-act="billimport">Import Excel / CSV</button><button data-act="osxlsx" ${Object.keys(state.bills).length ? "" : "disabled"}>Excel</button>
+  <button class="primary" data-act="remindall" ${list.some((p) => p.overdue > 0) ? "" : "disabled"}>Remind all overdue</button></div></div>
+  ${ready ? "" : `<div class="banner warn"><b>Direct sending is not set up yet.</b> Reminders open ready-written in Gmail or Yahoo Mail for you to press Send. To send straight from the app (free), finish <a href="#/settings">Settings → Email sending</a> once — about 5 minutes.</div>`}
+  <div class="tiles">
+    <a class="tile info" href="#/outstanding"><div class="lbl">Total outstanding</div><div class="v">${compact(t.total)}</div></a>
+    <a class="tile crit" href="#/outstanding?f=overdue"><div class="lbl">Overdue</div><div class="v">${compact(t.overdue)}</div></a>
+    <div class="tile warn"><div class="lbl">Falling due in 7 days</div><div class="v">${compact(t.dueSoon)}</div></div>
+    <div class="tile"><div class="lbl">Parties with dues</div><div class="v">${t.parties}</div></div>
+  </div>
+  ${t.total ? `<div class="panel"><div class="panel-head"><div><h3>Ageing</h3><div class="sub">Outstanding by days past the due date</div></div></div>
+    <div class="agebar">${OS.BUCKETS.map((b) => t.buckets[b.key] ? `<span style="width:${(t.buckets[b.key] / totalAll) * 100}%;background:${BCOL[b.key]}" title="${b.label}: ${money(t.buckets[b.key])}"></span>` : "").join("")}</div>
+    <div class="agelegend">${OS.BUCKETS.map((b) => `<span><i style="background:${BCOL[b.key]}"></i>${b.label}<b class="num">${money(t.buckets[b.key])}</b></span>`).join("")}</div></div>` : ""}
+  <div class="panel"><div class="panel-head"><div><h3>Party-wise outstanding${f === "overdue" ? " · overdue only" : ""}</h3><div class="sub">Click a party to see its invoices, record payments or edit its email.</div></div>
+    <input id="osq" placeholder="Search party" style="min-width:200px"></div>
+  ${list.length ? `<div class="tbl-wrap"><table><thead><tr><th>Party</th><th>Email</th><th class="num">Invoices</th><th class="num">Outstanding</th><th class="num">Overdue</th><th>Oldest</th><th>Last reminder</th><th></th></tr></thead><tbody>
+    ${list.map((p) => `<tr class="click" data-go="#/party/${keyUrl(p.key)}" data-hay="${esc(p.name.toLowerCase())}"><td><b>${esc(p.name)}</b></td>
+      <td>${p.emails.length ? esc(p.emails.join(", ")) : '<span class="pill warn">add email</span>'}</td><td class="num">${p.bills.length}</td>
+      <td class="num"><b>${money(p.total)}</b></td><td class="num ${p.overdue ? "crit" : ""}">${p.overdue ? money(p.overdue) : "—"}</td><td>${odLabel(p.maxOverdue)}</td>
+      <td class="muted">${p.lastReminder ? when(p.lastReminder) : "never"}</td>
+      <td><button class="small primary" data-act="remind" data-key="${esc(p.key)}">Send reminder</button></td></tr>`).join("")}
+  </tbody></table></div>` : `<div class="empty">No outstanding invoices${f ? " in this view" : ""}. Add one with <b>+ Add invoice</b>, import your outstanding list from Tally / Excel, or use <b>Add to outstanding</b> on a sales order.</div>`}</div>`;
+  $("#osq")?.addEventListener("input", (e) => { const q = e.target.value.toLowerCase(); $$("tr[data-hay]").forEach((tr) => (tr.hidden = q && !tr.dataset.hay.includes(q))); });
+}
+
+function viewParty(key) {
+  key = decodeURIComponent(key || "");
+  const bills = Object.values(state.bills).filter((b) => b.partyKey === key).sort((a, b) => (a.dueDate || a.invoiceDate).localeCompare(b.dueDate || b.invoiceDate));
+  const pm = state.parties[key] || {};
+  const name = pm.name || bills[0]?.party || key;
+  if (!bills.length && !state.parties[key]) { main.innerHTML = `<div class="empty">No such party. <a href="#/outstanding">Back to outstanding</a></div>`; return; }
+  const open = bills.filter(OS.isOpen), closed = bills.filter((b) => !OS.isOpen(b));
+  const total = open.reduce((s, b) => s + OS.balance(b), 0);
+  const emails = pm.emails?.length ? pm.emails : partyEmails(key, name);
+  const history = bills.flatMap((b) => (b.reminders || []).map((r) => ({ ...r, inv: b.invoiceNo }))).sort((a, b) => b.at - a.at);
+  const seenAt = new Set();
+  const billRow = (b) => { const od = OS.overdueDays(b); return `<tr><td><b>${esc(b.invoiceNo || "—")}</b>${b.dealId && state.deals[b.dealId] ? ` <a class="muted" href="#/deal/${b.dealId}">deal ›</a>` : ""}</td><td>${OS.showDate(b.invoiceDate)}</td><td>${OS.showDate(b.dueDate) || "—"}</td>
+    <td class="num">${money(b.amount, b.currency)}</td><td class="num">${money(OS.received(b), b.currency)}</td><td class="num"><b>${money(OS.balance(b), b.currency)}</b></td>
+    <td>${OS.isOpen(b) ? odLabel(od) : b.writtenOff ? '<span class="pill">Written off</span>' : '<span class="pill ok">Received</span>'}</td><td class="num">${(b.reminders || []).length || ""}</td>
+    <td style="white-space:nowrap">${OS.isOpen(b) ? `<button class="small primary" data-act="payadd" data-id="${b.id}">Payment received</button>` : ""}<button class="small" data-act="billedit" data-id="${b.id}">Edit</button><button class="small ghost" data-act="billdel" data-id="${b.id}" title="Delete">✕</button></td></tr>`; };
+  const head = `<thead><tr><th>Invoice</th><th>Date</th><th>Due</th><th class="num">Amount</th><th class="num">Received</th><th class="num">Balance</th><th>Status</th><th class="num">Reminders</th><th></th></tr></thead>`;
+  main.innerHTML = `
+  <div class="page-head"><div><div class="lbl"><a href="#/outstanding">Outstanding</a> ›</div><h2>${esc(name)}</h2><p>${open.length} open invoice(s) · outstanding <b>${money(total)}</b></p></div>
+    <div class="row"><button data-act="billadd" data-party="${esc(name)}">+ Add invoice</button>${open.length ? `<button class="primary" data-act="remind" data-key="${esc(key)}">Send payment reminder</button>` : ""}</div></div>
+  <div class="panel"><div class="panel-head"><div><h3>Contact for reminders</h3><div class="sub">Used for every reminder to this party. Several emails can be separated by commas.</div></div></div>
+    <div class="fields"><label class="field"><span class="lbl">To (email)</span><input id="pt-emails" value="${esc(emails.join(", "))}" placeholder="accounts@customer.com"></label>
+    <label class="field"><span class="lbl">CC</span><input id="pt-cc" value="${esc(pm.cc || "")}" placeholder="purchase@customer.com"></label>
+    <label class="field"><span class="lbl">Contact person (Dear …)</span><input id="pt-contact" value="${esc(pm.contact || "")}"></label>
+    <label class="field"><span class="lbl">Phone</span><input id="pt-phone" value="${esc(pm.phone || "")}"></label></div>
+    <button data-act="partysave" data-key="${esc(key)}" data-name="${esc(name)}">Save contact</button></div>
+  <div class="panel"><div class="panel-head"><h3>Open invoices</h3></div>${open.length ? `<div class="tbl-wrap"><table>${head}<tbody>${open.map(billRow).join("")}</tbody></table></div>` : `<div class="muted">Nothing outstanding from this party.</div>`}</div>
+  ${closed.length ? `<div class="panel"><div class="panel-head"><h3>Cleared invoices</h3></div><div class="tbl-wrap"><table>${head}<tbody>${closed.map(billRow).join("")}</tbody></table></div></div>` : ""}
+  <div class="panel"><div class="panel-head"><h3>Reminders sent</h3></div>${history.length ? `<div class="tbl-wrap"><table><tbody>${history.filter((r) => !seenAt.has(r.at) && seenAt.add(r.at)).map((r) => `<tr><td class="muted" style="white-space:nowrap">${when(r.at)}</td><td>${esc(OS.LEVELS[r.level]?.label || r.level || "")}</td><td>${esc(r.from || "")} → ${esc(r.to || "")}</td><td>${esc(r.method === "direct" ? "sent from app" : "opened in " + r.method)}</td><td>${esc(r.by || "")}</td></tr>`).join("")}</tbody></table></div>` : `<div class="muted">No reminders yet.</div>`}</div>`;
+}
+
+/* ----- modals ----- */
+function modal(title, body, width = 760) {
+  $("#modal").innerHTML = `<div class="modal-bg"><div class="modal" style="width:min(${width}px,100%)"><div class="modal-head"><h3>${esc(title)}</h3><button data-act="ed-cancel">Close</button></div><div class="modal-body">${body}</div></div></div>`;
+  document.body.style.overflow = "hidden";
+}
+function partyDatalist() {
+  const names = new Set([...Object.values(state.parties).map((p) => p.name), ...Object.values(state.bills).map((b) => b.party), ...Object.values(state.deals).map(dealName)]);
+  return `<datalist id="partylist">${[...names].filter(Boolean).sort().map((n) => `<option value="${esc(n)}">`).join("")}</datalist>`;
+}
+function openBill(b, preset = {}) {
+  const x = b || OS.newBill({ creditDays: 30, ...preset });
+  const key = x.partyKey || OS.partyKey(x.party);
+  const em = preset.email || (x.party ? partyEmails(key, x.party).join(", ") : "");
+  modal(b ? `Edit invoice ${b.invoiceNo}` : "Add invoice to outstanding", `
+    <div class="fields"><label class="field"><span class="lbl">Party (customer)</span><input id="b-party" list="partylist" value="${esc(x.party)}">${partyDatalist()}</label>
+    <label class="field"><span class="lbl">Party email(s) for reminders</span><input id="b-email" value="${esc(em)}" placeholder="accounts@customer.com"></label>
+    <label class="field"><span class="lbl">Invoice no.</span><input id="b-no" value="${esc(x.invoiceNo)}"></label>
+    <label class="field"><span class="lbl">Invoice date</span><input id="b-date" type="date" value="${esc(x.invoiceDate)}"></label>
+    <label class="field"><span class="lbl">Credit days</span><input id="b-days" inputmode="numeric" value="${x.creditDays ?? ""}"></label>
+    <label class="field"><span class="lbl">Due date</span><input id="b-due" type="date" value="${esc(x.dueDate)}"></label>
+    <label class="field"><span class="lbl">Invoice amount (incl. GST)</span><input id="b-amt" inputmode="decimal" value="${x.amount || ""}"></label>
+    <label class="field"><span class="lbl">Notes</span><input id="b-notes" value="${esc(x.notes || "")}"></label></div>
+    ${b && OS.received(b) ? `<p class="muted">Received so far: ${money(OS.received(b))} (${b.payments.length} payment(s)).</p>` : ""}
+    <div class="row"><button class="primary" data-act="billsave" data-id="${b ? b.id : ""}" data-deal="${esc(preset.dealId || x.dealId || "")}" data-src="${esc(preset.source || x.source || "manual")}">Save invoice</button></div>`);
+  const upd = () => { const d = $("#b-date").value, n = $("#b-days").value; if (d && n !== "") $("#b-due").value = OS.addDays(d, +n); };
+  $("#b-date").addEventListener("change", upd); $("#b-days").addEventListener("input", upd);
+  $("#b-party").addEventListener("change", (e) => { if (!$("#b-email").value) $("#b-email").value = partyEmails(OS.partyKey(e.target.value), e.target.value).join(", "); });
+}
+function saveBill(btn) {
+  const party = $("#b-party").value.trim(), amt = num($("#b-amt").value);
+  if (!party) { toast("Enter the party name", "crit"); return; }
+  if (!amt) { toast("Enter the invoice amount", "crit"); return; }
+  const old = btn.dataset.id ? state.bills[btn.dataset.id] : null;
+  const days = $("#b-days").value.trim();
+  const b = OS.newBill({ ...(old || {}), party, invoiceNo: $("#b-no").value, invoiceDate: $("#b-date").value, creditDays: days === "" ? null : +days, dueDate: $("#b-due").value || $("#b-date").value, amount: amt, notes: $("#b-notes").value.trim(), dealId: btn.dataset.deal || old?.dealId, source: btn.dataset.src });
+  state.bills[b.id] = b;
+  const em = OS.splitEmails($("#b-email").value);
+  if (em.length) saveParty(b.partyKey, { name: state.parties[b.partyKey]?.name || party, emails: em });
+  else if (!state.parties[b.partyKey]) saveParty(b.partyKey, { name: party, emails: [] });
+  if (b.dealId && state.deals[b.dealId]) { addLog(state.deals[b.dealId], `Invoice ${b.invoiceNo || ""} of ${money(b.amount)} added to outstanding`); touch(state.deals[b.dealId]); }
+  closeEditor(); persist(); toast(old ? "Invoice updated" : "Invoice added to outstanding", "ok");
+}
+function openPayment(b) {
+  modal(`Payment received · ${b.party} · ${b.invoiceNo || ""}`, `
+    <p class="muted" style="margin-top:0">Balance ${money(OS.balance(b))}. Enter a part payment, or the full balance to close the invoice.</p>
+    <div class="fields"><label class="field"><span class="lbl">Amount received</span><input id="p-amt" inputmode="decimal" value="${OS.balance(b)}"></label>
+    <label class="field"><span class="lbl">Date</span><input id="p-date" type="date" value="${OS.todayIso()}"></label>
+    <label class="field"><span class="lbl">Reference (UTR / cheque no.)</span><input id="p-ref"></label></div>
+    <div class="row"><button class="primary" data-act="paysave" data-id="${b.id}">Save payment</button><button class="ghost" data-act="writeoff" data-id="${b.id}">Write off balance</button></div>`, 620);
+}
+
+// Reminder composer: editable subject / message, bill table added automatically, send direct or open in Gmail / Yahoo.
+let remindKey = null;
+function openRemind(key) {
+  const p = OS.partySummary(state.bills, state.parties).find((x) => x.key === key);
+  if (!p) { toast("Nothing outstanding for this party", "crit"); return; }
+  remindKey = key;
+  const cfg = mailCfg(), ready = mailerReady(cfg);
+  const emails = p.emails.length ? p.emails : partyEmails(key, p.name);
+  const draftR = OS.reminderDraft({ party: p, bills: p.bills, profile: profile(), company: ourCompany() });
+  const senders = cfg.senders || [];
+  modal(`Payment reminder · ${p.name}`, `
+    <div class="fields">
+      ${ready ? `<label class="field"><span class="lbl">Send from</span><select id="r-from">${senders.map((s) => `<option value="${esc(s.email)}" ${s.email === cfg.defaultFrom ? "selected" : ""}>${esc(s.email)}</option>`).join("")}</select></label>` : ""}
+      <label class="field"><span class="lbl">To</span><input id="r-to" value="${esc(emails.join(", "))}" placeholder="accounts@customer.com"></label>
+      <label class="field"><span class="lbl">CC</span><input id="r-cc" value="${esc([p.cc, cfg.cc].filter(Boolean).join(", "))}"></label>
+      <label class="field"><span class="lbl">Tone</span><select id="r-level">${Object.entries(OS.LEVELS).map(([k, v]) => `<option value="${k}" ${k === draftR.level ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select></label>
+    </div>
+    <label class="field"><span class="lbl">Subject</span><input id="r-subject" value="${esc(draftR.subject)}"></label>
+    <label class="field" style="margin-top:8px"><span class="lbl">Message (opening)</span><textarea id="r-intro" rows="5">${esc(draftR.intro)}</textarea></label>
+    <div class="tbl-wrap" style="margin:8px 0"><table class="mini"><thead><tr><th></th><th>Invoice</th><th>Date</th><th>Due</th><th class="num">Balance</th><th>Status</th></tr></thead><tbody>
+      ${p.bills.map((b) => `<tr><td><input type="checkbox" class="r-bill" value="${b.id}" checked></td><td>${esc(b.invoiceNo || "—")}</td><td>${OS.showDate(b.invoiceDate)}</td><td>${OS.showDate(b.dueDate)}</td><td class="num">${money(OS.balance(b))}</td><td>${odLabel(OS.overdueDays(b))}</td></tr>`).join("")}
+    </tbody></table></div>
+    <label class="field"><span class="lbl">Message (closing)</span><textarea id="r-closing" rows="6">${esc(draftR.closing)}</textarea></label>
+    <div id="r-err"></div>
+    <div class="row" style="margin-top:10px">
+      ${ready ? `<button class="primary" data-act="remindsend">Send now</button>` : ""}
+      <button data-act="remindopen" data-via="gmail">Open in Gmail</button><button data-act="remindopen" data-via="yahoo">Open in Yahoo Mail</button><button class="ghost" data-act="remindopen" data-via="mailto">Other mail app</button>
+      ${ready ? "" : `<span class="muted" style="font-size:12.5px">Set up <a href="#/settings" data-act="ed-cancel">direct sending</a> to send without leaving the app.</span>`}
+    </div>`, 860);
+  $("#r-level").addEventListener("change", (e) => {
+    const d = OS.reminderDraft({ party: p, bills: p.bills, profile: profile(), company: ourCompany(), level: e.target.value });
+    $("#r-subject").value = d.subject; $("#r-intro").value = d.intro;
+  });
+}
+function reminderFromForm() {
+  const ids = new Set($$(".r-bill").filter((c) => c.checked).map((c) => c.value));
+  const bills = Object.values(state.bills).filter((b) => ids.has(b.id));
+  const to = OS.splitEmails($("#r-to").value).join(", "), cc = OS.splitEmails($("#r-cc").value).join(", ");
+  const body = OS.reminderBody({ intro: $("#r-intro").value, closing: $("#r-closing").value, bills });
+  return { bills, to, cc, subject: $("#r-subject").value.trim(), level: $("#r-level").value, from: $("#r-from")?.value || "", ...body };
+}
+function logReminder(key, m, method) {
+  const at = Date.now();
+  for (const b of m.bills) { b.reminders = [...(b.reminders || []), { at, from: m.from, to: m.to, level: m.level, method, by: device.me || "" }]; b.updatedAt = at; }
+  saveParty(key, { name: state.parties[key]?.name || m.bills[0]?.party || key, emails: OS.splitEmails(m.to) });
+  for (const id of new Set(m.bills.map((b) => b.dealId).filter((x) => state.deals[x]))) { addLog(state.deals[id], `Payment reminder ${method === "direct" ? "sent" : "prepared"} to ${m.to}`); touch(state.deals[id]); }
+  persist();
+}
+async function sendReminder(btn) {
+  const m = reminderFromForm();
+  if (!m.bills.length) { toast("Tick at least one invoice", "crit"); return; }
+  if (!m.to) { toast("Enter the party's email address", "crit"); $("#r-to").focus(); return; }
+  btn.disabled = true; btn.textContent = "Sending…";
+  try {
+    const r = await sendMail(mailCfg(), { from: m.from, fromName: mailCfg().fromName || ourCompany(), to: m.to, cc: m.cc, subject: m.subject, text: m.text, html: m.html });
+    logReminder(remindKey, m, "direct");
+    closeEditor(); toast(`Reminder sent from ${r.from} to ${m.to}${r.quota !== undefined ? ` · ${r.quota} sends left today` : ""}`, "ok");
+  } catch (e) {
+    $("#r-err").innerHTML = `<div class="warnbox">Not sent: ${esc(e.message)}. You can still use “Open in Gmail / Yahoo Mail”.</div>`;
+    btn.disabled = false; btn.textContent = "Send now";
+  }
+}
+function openReminderIn(via) {
+  const m = reminderFromForm();
+  if (!m.bills.length) { toast("Tick at least one invoice", "crit"); return; }
+  const senders = (mailCfg().senders || []).map((s) => s.email);
+  const from = via === "gmail" ? m.from && !OS.isYahoo(m.from) ? m.from : senders.find((e) => !OS.isYahoo(e)) || "" : via === "yahoo" ? senders.find(OS.isYahoo) || "" : "";
+  const url = via === "gmail" ? OS.gmailComposeUrl({ ...m, from }) : via === "yahoo" ? OS.yahooComposeUrl(m) : OS.mailtoUrl(m);
+  if (via === "mailto") location.href = url; else window.open(url, "_blank", "noopener");
+  logReminder(remindKey, { ...m, from: from || m.from }, via === "mailto" ? "mail app" : via === "gmail" ? "Gmail" : "Yahoo Mail");
+  closeEditor(); toast("Reminder opened — press Send in your mail window", "ok");
+}
+function openRemindAll() {
+  const list = OS.partySummary(state.bills, state.parties).filter((p) => p.overdue > 0);
+  list.forEach((p) => { if (!p.emails.length) p.emails = partyEmails(p.key, p.name); });
+  const cfg = mailCfg(), ready = mailerReady(cfg);
+  if (!ready) { modal("Remind all overdue parties", `<p>Sending many reminders at once needs direct sending. Set it up once (free) in <a href="#/settings" data-act="ed-cancel">Settings → Email sending</a>. Until then, use <b>Send reminder</b> on each party.</p>`, 560); return; }
+  modal(`Remind ${list.length} overdue part${list.length > 1 ? "ies" : "y"}`, `
+    <div class="fields"><label class="field"><span class="lbl">Send from</span><select id="ra-from">${(cfg.senders || []).map((s) => `<option ${s.email === cfg.defaultFrom ? "selected" : ""}>${esc(s.email)}</option>`).join("")}</select></label></div>
+    <p class="muted" style="margin-top:0">Each party gets its own email listing only its invoices, worded by how overdue it is. Parties without an email are skipped.</p>
+    <div class="tbl-wrap"><table class="mini"><thead><tr><th></th><th>Party</th><th>Email</th><th class="num">Overdue</th><th>Tone</th><th>Result</th></tr></thead><tbody>
+    ${list.map((p) => `<tr><td><input type="checkbox" class="ra" value="${esc(p.key)}" ${p.emails.length ? "checked" : "disabled"}></td><td>${esc(p.name)}</td><td>${p.emails.length ? esc(p.emails.join(", ")) : '<span class="pill warn">no email</span>'}</td>
+      <td class="num">${money(p.overdue)}</td><td>${esc(OS.LEVELS[OS.levelFor(p.maxOverdue)].label)}</td><td class="ra-res" data-key="${esc(p.key)}"></td></tr>`).join("")}
+    </tbody></table></div><div class="row" style="margin-top:10px"><button class="primary" data-act="remindallsend">Send reminders</button></div>`, 900);
+}
+async function sendAll(btn) {
+  const cfg = mailCfg(), from = $("#ra-from").value;
+  const keys = $$(".ra").filter((c) => c.checked).map((c) => c.value);
+  if (!keys.length) return;
+  if (!confirm(`Send ${keys.length} payment reminder email(s) from ${from}?`)) return;
+  btn.disabled = true;
+  let ok = 0;
+  for (const key of keys) {
+    const cell = $(`.ra-res[data-key="${CSS.escape(key)}"]`);
+    const p = OS.partySummary(state.bills, state.parties).find((x) => x.key === key);
+    if (!p) continue;
+    const to = (p.emails.length ? p.emails : partyEmails(key, p.name)).join(", ");
+    const d = OS.reminderDraft({ party: p, bills: p.bills, profile: profile(), company: ourCompany() });
+    const body = OS.reminderBody({ intro: d.intro, closing: d.closing, bills: p.bills });
+    cell.textContent = "sending…";
+    try {
+      await sendMail(cfg, { from, fromName: cfg.fromName || ourCompany(), to, cc: [p.cc, cfg.cc].filter(Boolean).join(", "), subject: d.subject, ...body });
+      logReminder(key, { bills: p.bills, from, to, level: d.level }, "direct");
+      cell.innerHTML = '<span class="pill ok">sent</span>'; ok++;
+    } catch (e) { cell.innerHTML = `<span class="pill crit" title="${esc(e.message)}">failed</span> <span class="muted" style="font-size:11px">${esc(e.message)}</span>`; }
+  }
+  btn.textContent = `Done — ${ok} sent`;
+  toast(`${ok} of ${keys.length} reminders sent`, ok === keys.length ? "ok" : "crit");
+}
+
+/* ----- import ----- */
+async function readSheetRaw(file) {
+  const XLSX = window.XLSX;
+  const buf = await file.arrayBuffer();
+  const wb = /\.csv$/i.test(file.name) ? XLSX.read(new TextDecoder().decode(buf), { type: "string", raw: true }) : XLSX.read(buf, { type: "array" });
+  let best = [], n = -1;
+  for (const sn of wb.SheetNames) {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: true, defval: "" });
+    const c = rows.reduce((s, r) => s + r.filter((x) => String(x).trim()).length, 0);
+    if (c > n) { best = rows; n = c; }
+  }
+  return best;
+}
+let pendingImport = null;
+function pickImport() {
+  const p = $("#filepick");
+  const old = p.accept;
+  p.accept = ".xlsx,.xls,.xlsm,.ods,.csv";
+  p.onchange = async () => {
+    const f = p.files[0]; p.value = ""; p.accept = old;
+    if (!f) return;
+    try {
+      const res = OS.importRows(await readSheetRaw(f));
+      if (!res.bills.length) throw new Error("No outstanding rows found in this file");
+      pendingImport = res;
+      const tot = res.bills.reduce((s, b) => s + b.pending, 0);
+      modal(`Import outstanding — ${f.name}`, `
+        <p style="margin-top:0"><b>${res.bills.length}</b> open invoice(s) from <b>${new Set(res.bills.map((b) => OS.partyKey(b.party))).size}</b> part(ies), total <b>${money(tot)}</b>${res.skipped ? ` · ${res.skipped} row(s) skipped (zero / credit balance)` : ""}.</p>
+        <div class="tbl-wrap" style="max-height:320px"><table class="mini"><thead><tr><th>Party</th><th>Invoice</th><th>Date</th><th>Due</th><th class="num">Pending</th></tr></thead><tbody>
+        ${res.bills.slice(0, 200).map((b) => `<tr><td>${esc(b.party)}</td><td>${esc(b.invoiceNo)}</td><td>${OS.showDate(b.invoiceDate)}</td><td>${OS.showDate(b.dueDate)}</td><td class="num">${money(b.pending)}</td></tr>`).join("")}</tbody></table></div>
+        <label class="chk" style="display:flex;gap:6px;margin:10px 0"><input type="checkbox" id="imp-full"> This is my complete current outstanding list — earlier imported invoices missing from it have been paid</label>
+        <p class="muted" style="font-size:12.5px">Invoices already in the app (same party and invoice no.) are updated, not duplicated. ${Object.keys(res.emails).length ? `Emails for ${Object.keys(res.emails).length} part(ies) will be saved.` : "Tip: add an “Email” column to save party emails too."}</p>
+        <button class="primary" data-act="importapply">Import</button>`, 860);
+    } catch (e) { toast(e.message, "crit"); }
+  };
+  p.click();
+}
+function applyImport() {
+  const res = pendingImport; if (!res) return;
+  const r = OS.applyImport(state.bills, res.bills, { fullList: $("#imp-full").checked });
+  for (const b of res.bills) { const k = OS.partyKey(b.party); if (!state.parties[k]) saveParty(k, { name: b.party, emails: [] }); }
+  for (const [k, em] of Object.entries(res.emails)) saveParty(k, { emails: em });
+  pendingImport = null; closeEditor(); persist();
+  toast(`Imported: ${r.added} new, ${r.updated} updated${r.cleared ? `, ${r.cleared} marked received` : ""}`, "ok");
+}
+function exportOutstanding() {
+  const XLSX = window.XLSX;
+  const rows = [["Party", "Email", "Invoice No", "Invoice Date", "Due Date", "Amount", "Received", "Balance", "Days overdue", "Reminders", "Last reminder"]];
+  for (const b of Object.values(state.bills).filter(OS.isOpen).sort((a, c) => a.party.localeCompare(c.party) || (a.dueDate || "").localeCompare(c.dueDate || ""))) {
+    const last = Math.max(0, ...(b.reminders || []).map((r) => r.at));
+    rows.push([b.party, partyEmails(b.partyKey, b.party).join(", "), b.invoiceNo, OS.showDate(b.invoiceDate), OS.showDate(b.dueDate), b.amount, OS.received(b), OS.balance(b), Math.max(0, OS.overdueDays(b)), (b.reminders || []).length, last ? new Date(last).toLocaleString("en-IN") : ""]);
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), "Outstanding");
+  XLSX.writeFile(wb, `Outstanding ${OS.showDate(OS.todayIso()).replace(/\//g, "-")}.xlsx`);
+}
+
+// Sales order → invoice: amount with GST, credit days read from the payment terms.
+function billFromSo(d) {
+  const so = d.docs.so;
+  const mode = gstMode(so, profile());
+  // GST per item, or the document's "GST 12% extra" when the items carry no rate
+  const docGst = num((String(so.terms?.taxes || "").match(/(\d+(?:\.\d+)?)\s*%/) || [])[1]);
+  const withGst = so.items.reduce((s, it) => s + (lineCalc(it.gst == null && docGst ? { ...it, gst: docGst } : it, mode).total || 0), 0) || docTotal(so);
+  const cd = OS.creditDays(so.terms?.payment) ?? OS.creditDays(d.docs.po?.terms?.payment) ?? 30;
+  openBill(null, { party: so.party || dealName(d), amount: Math.round(withGst * 100) / 100, creditDays: cd, dealId: d.id, source: "so", email: d.email || "", currency: so.currency || "INR" });
+}
+const dealBills = (d) => Object.values(state.bills).filter((b) => b.dealId === d.id);
+
+/* ----- email sending setup (settings) ----- */
+function mailPanel() {
+  const m = mailCfg(), ready = mailerReady(m);
+  return `<div class="panel" id="mailsetup"><div class="panel-head"><div><h3>Email sending — free, from your own Gmail / Yahoo</h3>
+    <div class="sub">Status: <b>${ready ? `Connected · sends as ${esc((m.senders || []).map((s) => s.email).join(" and "))}` : m.url ? "URL saved — press Connect & test" : "Not set up — reminders open in Gmail / Yahoo compose instead"}</b></div></div></div>
+    <ol class="setup-steps">
+      <li>Sign in to <b>Gmail</b> with the ID you want to send from, then open <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener">script.google.com → New project</a>.</li>
+      <li>Press <b>Copy script code</b> below, delete the sample code in the editor, paste, and press <b>Save</b> (💾). The code already contains your secret key.</li>
+      <li><b>Deploy → New deployment</b> → gear icon → <b>Web app</b>. Execute as: <b>Me</b>. Who has access: <b>Anyone</b>. Press <b>Deploy</b> → <b>Authorize access</b> → choose the Gmail ID → if Google shows “Google hasn’t verified this app”, press <b>Advanced → Go to project (unsafe)</b> → <b>Allow</b>. This only lets <i>your own</i> script send mail from your account.</li>
+      <li>Copy the <b>Web app URL</b> (ends with <code>/exec</code>), paste it below and press <b>Connect &amp; test</b>.</li>
+      <li><b>To send from the Yahoo ID too:</b> in Gmail open <b>Settings ⚙ → See all settings → Accounts and Import → Send mail as → Add another email address</b>. Enter the Yahoo address, untick “Treat as an alias” if you want replies to stay in Yahoo, then use SMTP server <code>smtp.mail.yahoo.com</code>, port <code>465</code> (SSL), username = the Yahoo address, password = a <b>Yahoo app password</b> (Yahoo → Account info → Account security → Generate app password; turn on 2-step verification if Yahoo asks). Confirm with the code Yahoo receives, then press <b>Connect &amp; test</b> again — the Yahoo ID is added as a sender.</li>
+    </ol>
+    <div class="fields"><label class="field"><span class="lbl">Web app URL</span><input id="m-url" value="${esc(m.url || "")}" placeholder="https://script.google.com/macros/s/…/exec"></label>
+      <label class="field"><span class="lbl">Secret key (inside the script)</span><input id="m-secret" value="${esc(m.secret || "")}" readonly placeholder="created when you copy the code"></label>
+      <label class="field"><span class="lbl">Sender name shown to customers</span><input id="m-name" value="${esc(m.fromName || "")}" placeholder="${esc(profile().name || state.settings.company)}"></label>
+      <label class="field"><span class="lbl">Always CC (optional)</span><input id="m-cc" value="${esc(m.cc || "")}" placeholder="e.g. your other email ID"></label>
+      ${(m.senders || []).length ? `<label class="field"><span class="lbl">Default sender</span><select id="m-default">${m.senders.map((s) => `<option ${s.email === m.defaultFrom ? "selected" : ""}>${esc(s.email)}</option>`).join("")}</select></label>` : ""}</div>
+    <div class="row"><button data-act="mailcopy">Copy script code</button><button class="primary" data-act="mailtest">Connect &amp; test</button>${m.secret ? `<button class="ghost" data-act="mailnewsecret">New secret key</button>` : ""}<span class="muted" id="m-status">${m.quota !== undefined && m.testedAt ? `Last test ${when(m.testedAt)} · ${m.quota} emails left today (Gmail allows about 100 a day)` : ""}</span></div>
+    <p class="muted" style="font-size:12.5px">Everything here is free: Google Apps Script and Gmail cost nothing. The secret key stops anyone else from using your script; keep the web app URL and key private (they are shared with your checkers through the encrypted team workspace).</p></div>`;
+}
+function saveMail(patch) { state.settings.mail = { ...mailCfg(), ...patch }; state.settings.updatedAt = Date.now(); persist(); }
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-act]");
+  if (!b) return;
+  const act = b.dataset.act;
+  switch (act) {
+    case "billadd": openBill(null, b.dataset.party ? { party: b.dataset.party } : {}); break;
+    case "billedit": openBill(state.bills[b.dataset.id]); break;
+    case "billsave": saveBill(b); break;
+    case "billdel": { const x = state.bills[b.dataset.id]; if (confirm(`Delete invoice ${x.invoiceNo || ""} of ${x.party}?`)) { deleteRecord("bills", x.id); persist(); } break; }
+    case "billfromso": billFromSo(state.deals[b.dataset.id]); break;
+    case "payadd": openPayment(state.bills[b.dataset.id]); break;
+    case "paysave": {
+      const x = state.bills[b.dataset.id], amt = num($("#p-amt").value);
+      if (!amt || amt <= 0) { toast("Enter the amount received", "crit"); return; }
+      x.payments = [...(x.payments || []), { id: uid(), date: $("#p-date").value || OS.todayIso(), amount: amt, ref: $("#p-ref").value.trim(), by: device.me || "" }];
+      x.updatedAt = Date.now();
+      if (x.dealId && state.deals[x.dealId]) { addLog(state.deals[x.dealId], `Payment ${money(amt)} received against invoice ${x.invoiceNo || ""}`); touch(state.deals[x.dealId]); }
+      closeEditor(); persist(); toast(OS.isOpen(x) ? `Part payment saved — balance ${money(OS.balance(x))}` : "Invoice fully received", "ok"); break;
+    }
+    case "writeoff": { const x = state.bills[b.dataset.id]; if (confirm(`Write off the balance ${money(OS.balance(x))}?`)) { x.writtenOff = Date.now(); x.updatedAt = Date.now(); closeEditor(); persist(); } break; }
+    case "partysave": saveParty(b.dataset.key, { name: b.dataset.name, emails: OS.splitEmails($("#pt-emails").value), cc: OS.splitEmails($("#pt-cc").value).join(", "), contact: $("#pt-contact").value.trim(), phone: $("#pt-phone").value.trim() }); persist(); toast("Contact saved", "ok"); break;
+    case "remind": e.preventDefault(); openRemind(b.dataset.key); break;
+    case "remindsend": sendReminder(b); break;
+    case "remindopen": openReminderIn(b.dataset.via); break;
+    case "remindall": openRemindAll(); break;
+    case "remindallsend": sendAll(b); break;
+    case "billimport": pickImport(); break;
+    case "importapply": applyImport(); break;
+    case "osxlsx": exportOutstanding(); break;
+    case "mailcopy": {
+      let secret = mailCfg().secret;
+      if (!secret) { secret = newSecret(); saveMail({ secret }); }
+      const code = scriptSource(secret);
+      try { await navigator.clipboard.writeText(code); toast("Script code copied — paste it into script.google.com", "ok"); }
+      catch { modal("Script code", `<p class="muted">Select all and copy:</p><textarea rows="18" style="width:100%;font:12px var(--mono)" readonly>${esc(code)}</textarea>`, 860); }
+      break;
+    }
+    case "mailnewsecret": if (confirm("Create a new secret key? You must copy the script code again and redeploy it.")) { saveMail({ secret: newSecret(), senders: [] }); toast("New key created — copy the script code again", "ok"); } break;
+    case "mailtest": {
+      const url = $("#m-url").value.trim();
+      const patch = { url, fromName: $("#m-name").value.trim(), cc: OS.splitEmails($("#m-cc").value).join(", ") };
+      if ($("#m-default")) patch.defaultFrom = $("#m-default").value;
+      if (!SCRIPT_URL_RE.test(url)) { toast("Paste the Web app URL — it starts with https://script.google.com/macros/s/ and ends with /exec", "crit"); return; }
+      if (!mailCfg().secret) { toast("First press “Copy script code” and deploy that code", "crit"); return; }
+      $("#m-status").textContent = "Testing…";
+      try {
+        const r = await testMailer({ ...mailCfg(), ...patch });
+        const senders = [r.account, ...(r.aliases || [])].filter(Boolean).map((email) => ({ email }));
+        saveMail({ ...patch, senders, account: r.account, quota: r.quota, testedAt: Date.now(), defaultFrom: patch.defaultFrom && senders.some((s) => s.email === patch.defaultFrom) ? patch.defaultFrom : senders[0]?.email });
+        toast(`Connected — can send as ${senders.map((s) => s.email).join(" and ")}`, "ok");
+      } catch (err) { saveMail(patch); toast(err.message, "crit"); }
+      break;
+    }
+  }
+});
+
 /* ---------------- settings ---------------- */
 function viewSettings() {
   const s = device.sync || { repo: "deepdalal27/pharma-business-automation-findeependence", branch: "workspace-data", path: "workspace.enc.json", token: "", passphrase: "" };
@@ -547,8 +958,11 @@ function viewSettings() {
     <div class="fields">${[["name", "Company name"], ["gstin", "GSTIN"], ["pan", "PAN"], ["phone", "Phone"], ["email", "Email"], ["contact", "Contact person"], ["drugLic", "Drug licence no."], ["website", "Website"]].map(([k, l]) => `<label class="field"><span class="lbl">${l}</span><input data-prof="${k}" value="${esc(profile()[k] || (k === "name" && !/^your company/i.test(state.settings.company) ? state.settings.company : ""))}"></label>`).join("")}</div>
     <div class="terms-grid"><label class="field"><span class="lbl">Address (one line per row)</span><textarea rows="4" data-prof="address">${esc(profile().address || "")}</textarea></label>
     <label class="field"><span class="lbl">Quotation terms &amp; conditions (printed on page 2)</span><textarea rows="4" data-prof="quoteTnc">${esc(profile().quoteTnc || "")}</textarea></label>
-    <label class="field"><span class="lbl">Sales order terms &amp; conditions (printed on page 2)</span><textarea rows="4" data-prof="soTnc">${esc(profile().soTnc || "")}</textarea></label></div>
+    <label class="field"><span class="lbl">Sales order terms &amp; conditions (printed on page 2)</span><textarea rows="4" data-prof="soTnc">${esc(profile().soTnc || "")}</textarea></label>
+    <label class="field"><span class="lbl">Bank details (added to payment reminders)</span><textarea rows="4" data-prof="bank" placeholder="Bank, A/c name, A/c no., IFSC, branch">${esc(profile().bank || "")}</textarea></label></div>
     <div class="row" style="margin-top:10px"><button class="primary" data-act="saveprofile">Save company profile</button><span class="muted">State for GST (CGST+SGST vs IGST) is taken from the first 2 digits of the GSTIN.</span></div></div>
+
+  ${mailPanel()}
 
   <div class="panel"><div class="panel-head"><div><h3>Team sharing (one workspace for all 3 checkers)</h3><div class="sub">Status: <b>${esc(syncStatus.msg)}</b></div></div></div>
     <p class="muted" style="margin-top:0">Data is saved — encrypted with your team passphrase — in this GitHub repository, on its own branch. Create a <b>fine-grained GitHub token</b> limited to this one repository with <b>Contents: Read and write</b> (github.com → Settings → Developer settings → Fine-grained tokens), paste it below, choose a passphrase, connect, then send the invite link privately to the checkers. Opening the link sets up their device; no logins.</p>
@@ -581,6 +995,7 @@ function viewHelp() {
     <li><b>Purchase order comes in.</b> Drop the PO. It is filed to the right deal automatically (by quotation number or customer) and compared with the quotation: item, quantity, quality/grade, rate, amount, payment, delivery, shipment, taxes, shelf life, documents, validity. Every difference is listed at the top in plain words.</li>
     <li><b>Three-level sign-off.</b> Level 1 ticks and reconciles first, then level 2, then level 3. Mismatches need a remark. If a document is changed after someone ticked, their tick is marked out of date and must be redone.</li>
     <li><b>Sales order.</b> Press <i>Create from PO</i> (or upload your SO). Its <i>PDF</i> mirrors the customer's PO layout: three address boxes, payment and Incoterms, PO and RFQ references, a conditions table (basic price, CGST + SGST or IGST), the amount in words and your terms page. It is compared with the PO in the same way and signed off by the three checkers. Then <i>Mark completed</i>.</li>
+    <li><b>Collect the payment.</b> Press <i>Add to outstanding</i> on the sales order (or import Tally's bills receivable). The <a href="#/outstanding">Outstanding</a> tab shows who owes what and how overdue it is. <i>Send reminder</i> emails the party a polite, itemised request to clear the dues — straight from the app once <a href="#/settings">Email sending</a> is set up (free, through your own Gmail), or ready-written in Gmail / Yahoo Mail.</li>
   </ol>
   <div class="panel" style="margin-top:14px"><h3 style="font:800 18px var(--display);margin-bottom:6px">What counts as a mismatch</h3>
   <p class="muted" style="margin:0">Red (<b>Mismatch</b>): item missing or extra, strength, quantity, quality/grade (IP/BP/USP…), rate, GST %, order value, currency, payment / delivery / shipment / taxes / shelf-life terms, PO after quotation validity. Amber (<b>Review</b>): unit, HSN code, item code, delivery date, a term stated in only one document, other wording differences, arithmetic errors, reference numbers. Blue (<b>Note</b>): same item or term worded differently (e.g. “Delivered At Place” vs “DAP”).</p></div>`;
@@ -733,7 +1148,7 @@ document.addEventListener("input", (e) => {
     const tot = $("#ed-total"); if (tot) tot.textContent = fmtNum(docTotal({ items: draft.doc.items.map((it) => ({ qty: num(it.qty), rate: num(it.rate), amount: num(it.amount) })) }));
   }
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && draft) closeEditor(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && (draft || $("#modal").innerHTML)) closeEditor(); });
 
 function openPaste(dealId, kind) {
   draft = { dealId, kind, doc: { items: [] }, tab: "paste" };
@@ -749,12 +1164,14 @@ function render() {
   const [path, query = ""] = h.slice(1).split("?");
   const parts = path.split("/").filter(Boolean);
   const route = parts[0] || "dash";
-  renderHeader(route === "deal" ? "deal" : route);
+  renderHeader(route === "deal" ? "deal" : route === "party" ? "outstanding" : route);
   if (route === "dash") viewDash();
   else if (route === "add") viewAdd();
   else if (route === "deals") viewDeals(query);
   else if (route === "deal") viewDeal(parts[1], parts[2]);
   else if (route === "settings") viewSettings();
+  else if (route === "outstanding") viewOutstanding(query);
+  else if (route === "party") viewParty(parts[1]);
   else if (route === "help") viewHelp();
   else viewDash();
 }
