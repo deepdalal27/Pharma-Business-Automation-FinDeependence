@@ -1,0 +1,6 @@
+{
+ "accounts": {},
+ "status": "missing-secrets",
+ "message": "INBOX_EMAIL, INBOX_APP_PASSWORD, WORKSPACE_PASSPHRASE",
+ "statusAt": "2026-12-05T19:23:03.476Z"
+}
