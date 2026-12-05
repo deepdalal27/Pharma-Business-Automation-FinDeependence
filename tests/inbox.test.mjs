@@ -29,13 +29,42 @@ test("only recognised RFQs and POs with items are filed without asking", () => {
   assert.equal(IN.decide([res("po"), res(null, [])]).status, "file"); // empty body next to a PO attachment is dropped
   const q = IN.decide([res("quotation")]);
   assert.equal(q.status, "review");
-  assert.match(q.reason, /quotation or sales order/);
+  assert.equal(q.reason, "unsure");
   assert.equal(IN.decide([res(null)]).status, "review"); // items but type unclear
   assert.equal(IN.decide([res("po", [])]).status, "review"); // says PO but no items read
   assert.equal(IN.decide([res(null, [])]).status, "ignore");
   assert.equal(IN.decide([]).status, "ignore");
   const d = IN.decide([res("po")]);
   assert.equal(d.docs[0].doc.kind, "po");
+});
+
+test("customer emails: asking for a price is an RFQ, statements are not orders", () => {
+  // "Quotation require" is the customer asking for a quotation → RFQ, filed without asking
+  const sugar = IN.decide([res("quotation", [item({ name: "Sugar", qty: 2000 })])], { subject: "Quotation require--Sugar-2000Kgs Dholka Unit.", text: "" });
+  assert.equal(sugar.status, "file");
+  assert.equal(sugar.docs[0].doc.kind, "rfq");
+  assert.equal(IN.decide([res(null)], { subject: "RATE REQUIRED", text: "" }).guess, "rfq");
+  // broker contract notes: items-like rows in a PDF, but the email is not about an order
+  assert.equal(IN.decide([res(null)], { subject: "Transaction/Holding.", text: "Dear client, please find attached", names: "TRX10285888.PDF" }).status, "ignore");
+  // a PO in an email body
+  assert.equal(IN.decide([res(null)], { subject: "Purchase Order 4500123", text: "" }).status, "file");
+  // unknown type but about an enquiry → ask
+  const u = IN.decide([res(null)], { subject: "Tender documents", text: "" });
+  assert.equal(u.status, "review");
+});
+
+test("customer company from the email, not the person or address", () => {
+  assert.equal(IN.companyFromDomain("purchase01@concordbiotech.com"), "Concord Biotech");
+  assert.equal(IN.companyFromDomain("x@shamrockindia.com"), "Shamrock India");
+  assert.equal(IN.companyFromDomain("x@gmail.com"), "");
+  assert.equal(IN.companyFromMail({ from: "DIGITAL VISION <digitalpurchase30@gmail.com>" }), "Digital Vision");
+  assert.equal(IN.companyFromMail({ from: "Geeta V <purchase8@shamrockindia.com>", text: "Please quote\n\nRegards\nGeeta V\nShamrock Pharmachemi Pvt. Ltd.\nMumbai 400001" }), "Shamrock Pharmachemi Pvt. Ltd");
+  assert.equal(IN.companyFromMail({ from: "Vishal Patel <purchase01@concordbiotech.com>", text: "Thanks" }), "Concord Biotech");
+  assert.ok(IN.notACompany("Geeta Vishwakarma <purchase8@shamrockindia.com>", "Geeta Vishwakarma <purchase8@shamrockindia.com>"));
+  assert.ok(IN.notACompany("Geeta Vishwakarma", "Geeta Vishwakarma <purchase8@shamrockindia.com>"));
+  assert.ok(IN.notACompany("", ""));
+  assert.ok(!IN.notACompany("Sunrise Healthcare Pvt Ltd", "Ravi <r@sunrise.example>"));
+  assert.deepEqual(IN.brief({ kind: "rfq", items: [item({ name: "Sugar", qty: 2000, unit: "kg" })] }).items[0], { name: "Sugar", qty: 2000, unit: "kg" });
 });
 
 test("IMAP reader helpers", () => {
@@ -86,6 +115,19 @@ test("IMAP reader: encrypted drop files and state, nothing twice", async () => {
   const r2 = await run(env, { gh, ImapFlow: FakeImap, simpleParser });
   assert.equal(r2.saved, 0);
   assert.deepEqual(await run({}, {}), { skipped: true }); // not set up: does nothing
+  // secrets missing: tells the app, and a run started by hand fails so it is not mistaken for success
+  const f2 = {};
+  const gh2 = { branchExists: async () => true, get: async (p) => (f2[p] ? { sha: "x", text: f2[p] } : null), put: async (p, t) => { f2[p] = t; } };
+  assert.deepEqual(await run({ INBOX_EMAIL: "me@yahoo.co.in" }, { gh: gh2 }), { skipped: true });
+  assert.equal(JSON.parse(f2["inbox/state.json"]).status, "missing-secrets");
+  await assert.rejects(run({ GITHUB_EVENT_NAME: "workflow_dispatch" }, { gh: gh2 }), /add these repository secrets/);
+  // a refused login is reported to the app
+  class BadImap extends FakeImap { async connect() { throw new Error("Command failed: AUTHENTICATIONFAILED Invalid credentials"); } }
+  await assert.rejects(run(env, { gh: gh2, ImapFlow: BadImap, simpleParser }));
+  assert.match(JSON.parse(f2["inbox/state.json"]).message, /refused the login/);
+  // after a good run the status is "ok"
+  const good = JSON.parse(files["inbox/state.json"]);
+  assert.equal(good.status, "ok");
 });
 
 test("Apps Script inbox action against simulated Gmail", () => {

@@ -4,7 +4,7 @@ import { TERMS, num, parseDate } from "./reconcile.js";
 import { parseLayout, validateDoc, itemsScore, textToLines, rowsToLines, linesToText, boilerplateStart } from "./layout.js";
 
 const KIND_WORDS = {
-  rfq: [/request\s+for\s+(quotation|quote|proposal)/, /\brfq\b/, /\benquiry\b/, /\binquiry\b/, /please\s+(quote|send.*(quote|quotation|offer))/, /\bkindly\s+quote\b/, /requirement/],
+  rfq: [/(quotation|quote|rates?|prices?|offer)\s*(is\s+|are\s+)?(require|request|need|want)/, /\b(send|share|give)\s+(us\s+)?(your\s+)?(best\s+|lowest\s+)?(quotation|quote|rates?|prices?|offer)/, /\bbest\s+(rates?|prices?)\b/, /request\s+for\s+(quotation|quote|proposal)/, /\brfq\b/, /\benquiry\b/, /\binquiry\b/, /please\s+(quote|send.*(quote|quotation|offer))/, /\bkindly\s+quote\b/, /requirement/],
   quotation: [/\bquotation\b/, /\bquote\s*(no|number|ref|#)/, /\bproforma\b/, /\bour\s+offer\b/, /\boffer\s*(no|ref)/, /we\s+are\s+pleased\s+to\s+(quote|offer)/, /\bprice\s+quote\b/],
   po: [/purchase\s+order/, /\bp\.?\s?o\.?\s*(no|number|#|date)/, /\bpo\s*(no|number|#)/, /please\s+supply/, /we\s+are\s+pleased\s+to\s+place/, /order\s+(is\s+)?placed/],
   so: [/sales\s+order/, /\bs\.?\s?o\.?\s*(no|number|#)/, /order\s+(acknowledg|confirm)/, /\bsales\s+confirmation\b/],

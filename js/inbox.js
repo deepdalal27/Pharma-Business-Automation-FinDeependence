@@ -34,23 +34,95 @@ export function parseAddress(s) {
   return { name: "", email: e };
 }
 
+// A customer asking for a price ("Quotation required", "Rate required", "send your best price") is an RFQ,
+// even though the word "quotation" is in it. Emails come from customers, so they are never our own quotation / SO.
+export const ASKS_PRICE = /(quotation|quote|rates?|prices?|offer)\s*(is\s+|are\s+)?(require|request|need|want)|\b(send|share|give)\s+(us\s+)?(your\s+)?(best\s+|lowest\s+)?(quotation|quote|rates?|prices?|offer)|\bbest\s+(rates?|prices?)\b|\bkindly\s+quote\b|\bplease\s+quote\b|\benquiry\b|\binquiry\b|\brfq\b|\brequirement\b/i;
+const SAYS_PO = /purchase\s*order|\bp\.?\s?o\.?\s*(no|number|#|date)\b|\bpo\s*[-:#]?\s*\d|order\s+(is\s+)?(placed|confirmed)|please\s+supply/i;
+
+/** Does the email itself (subject, body, file names — not the attachment contents) talk about an order or enquiry? */
+export const mentionsOrder = ({ subject = "", text = "", names = "" }) => RELEVANT.test(`${subject}\n${names}\n${String(text).slice(0, 6000)}`) || ASKS_PRICE.test(`${subject}\n${String(text).slice(0, 3000)}`);
+
+/** What the email says it is, from its own words: "rfq", "po" or null. */
+export function mailKind({ subject = "", text = "", names = "" }) {
+  const head = `${subject}\n${names}\n${String(text).slice(0, 3000)}`;
+  const po = SAYS_PO.test(head), rfq = ASKS_PRICE.test(head);
+  if (po && !rfq) return "po";
+  if (rfq && !po) return "rfq";
+  if (po && rfq) return SAYS_PO.test(subject) ? "po" : ASKS_PRICE.test(subject) ? "rfq" : null;
+  return null;
+}
+
 /**
  * Decide what to do with the documents read from one email.
- * Only RFQs and purchase orders with at least one item are filed automatically; anything else waits for review.
+ * Only RFQs and purchase orders with at least one item are filed automatically; anything else waits for a decision,
+ * and emails that do not talk about an order at all (bank / broker statements, newsletters…) are set aside.
  * @param {Array<{doc, warnings}>} results  output of readMail()
- * @returns {{status: "file"|"review"|"ignore", docs: Array<{doc, warnings}>, reason: string}}
+ * @param {{subject?, text?, names?}} mail  the email's own words
+ * @returns {{status: "file"|"review"|"ignore", docs: Array<{doc, warnings}>, reason: string, guess: string|null}}
  */
-export function decide(results) {
+export function decide(results, mail = null) {
+  const about = mail ? mentionsOrder(mail) : true;
+  const said = mail ? mailKind(mail) : null;
   const withItems = (results || []).filter((r) => r.doc && r.doc.items && r.doc.items.length);
-  const considered = withItems.length ? withItems : (results || []).filter((r) => r.doc && r.doc.detectedKind);
-  if (!considered.length) return { status: "ignore", docs: [], reason: "No RFQ or purchase order found in this email" };
-  for (const r of considered) r.doc.kind = r.doc.detectedKind || r.doc.kind || "rfq";
+  let considered = withItems.length ? withItems : (results || []).filter((r) => r.doc && r.doc.detectedKind);
+  for (const r of considered) {
+    let k = r.doc.detectedKind;
+    // in an email from a customer, "quotation" / "sales order" means they are asking for one, or sending an order
+    if (mail && (k === "quotation" || k === "so")) k = said || (k === "quotation" ? "rfq" : "po");
+    if (mail && !k && said) k = said;
+    r.doc.detectedKind = k || null;
+    r.doc.kind = k || r.doc.kind || "rfq";
+  }
+  if (!about && !considered.some((r) => r.doc.detectedKind)) considered = [];
+  if (!considered.length) return { status: "ignore", docs: [], reason: about ? "Nothing readable found in this email" : "Not about an order or enquiry", guess: null };
+  const guess = considered[0].doc.detectedKind || said || null;
   const auto = considered.every((r) => r.doc.items.length && ["rfq", "po"].includes(r.doc.detectedKind));
-  if (auto) return { status: "file", docs: considered, reason: "" };
-  const why = !withItems.length ? "No items could be read — please check"
-    : considered.some((r) => !r.doc.detectedKind) ? "Type of document not clear — please confirm"
-    : "Looks like a quotation or sales order, not an RFQ / PO — please confirm";
-  return { status: "review", docs: considered, reason: why };
+  if (auto) return { status: "file", docs: considered, reason: "", guess };
+  const why = !withItems.length ? "no-items" : !guess ? "unclear" : "unsure";
+  return { status: "review", docs: considered, reason: why, guess };
+}
+
+/* ---------------- who sent it ---------------- */
+
+const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|rocketmail|hotmail|outlook|live|msn|rediffmail|rediff|icloud|me|aol|proton|protonmail|zoho|zohomail|mail|gmx|yandex|in)\./i;
+const COMPANYISH = /\b(ltd|limited|pvt|private|llp|inc|corp|corporation|pharma|pharmaceuticals?|biotech|bio|industries|laborator(y|ies)|labs?|healthcare|life\s*sciences|chemicals?|chem|enterprises?|traders|trading|company|co\.|group|exports?|impex|agencies|drugs|remedies|formulations|organics|international|bank|finance|securities|capital|broking)\b/i;
+const DOMAIN_WORDS = ["pharmaceuticals", "pharma", "biotech", "healthcare", "lifesciences", "sciences", "life", "industries", "laboratories", "labs", "chemicals", "chem", "enterprises", "exports", "international", "india", "global", "group", "remedies", "organics", "drugs", "formulations", "impex", "trading", "traders", "medical", "medicare", "bio"];
+const title = (s) => s.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+
+/** "concordbiotech.com" → "Concord Biotech" */
+export function companyFromDomain(email) {
+  const dom = String(email || "").toLowerCase().split("@")[1] || "";
+  if (!dom || FREE_MAIL.test(dom)) return "";
+  let w = dom.split(".")[0].replace(/[-_]+/g, " ");
+  for (const k of DOMAIN_WORDS) w = w.replace(new RegExp(`(\\w)(${k})(?=\\b|\\s|$)`, "g"), "$1 $2");
+  return title(w.replace(/\s+/g, " ").trim());
+}
+
+/**
+ * The customer company behind an email: a company-like line in the signature, a company-like sender name,
+ * the business domain, or (for Gmail / Yahoo senders) the sender's name.
+ */
+export function companyFromMail({ from = "", text = "" }) {
+  const { name, email } = parseAddress(from);
+  const lines = String(text || "").split(/\n/).map((l) => l.replace(/[*_|]+/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
+  const sig = lines.slice(-30).reverse().concat(lines.slice(0, 6));
+  const fromSig = sig.find((l) => l.length >= 4 && l.length <= 60 && COMPANYISH.test(l) && !/[@:]|https?:|www\.|dear|regards|thank|subject|from|sent|please|kindly|\d{5,}/i.test(l) && /[a-z]{3}/i.test(l));
+  if (fromSig) return fromSig.replace(/^(for|from|m\/s\.?)\s+/i, "").replace(/[,.]+$/, "");
+  if (name && (COMPANYISH.test(name) || (name === name.toUpperCase() && /[A-Z]{3}/.test(name)))) return title(name);
+  return companyFromDomain(email) || name || email;
+}
+/** Is this "party" really a person / an address rather than a company? */
+export const notACompany = (party, from = "") => {
+  const p = String(party || "").trim();
+  if (!p || /@|<|>/.test(p) || /^(sir|madam|team|purchase|dear)\b/i.test(p)) return true;
+  const { name } = parseAddress(from);
+  return !!name && p.toLowerCase() === name.toLowerCase() && !COMPANYISH.test(p);
+};
+
+/** A short description of a document for the inbox: what, from whom, which products. */
+export function brief(doc) {
+  const items = (doc.items || []).filter((i) => i.name).map((i) => ({ name: String(i.name).slice(0, 80), qty: i.qty ?? null, unit: i.unit || "" }));
+  return { kind: doc.kind, docNo: doc.docNo || "", party: doc.party || "", items: items.slice(0, 6), count: items.length };
 }
 
 /** Keep stored copies small: the original text is cut, the rest of the document is kept. */
@@ -60,8 +132,3 @@ export function trimDoc(doc, max = 20000) {
   return d;
 }
 
-/** Short summary line for the inbox list. */
-export function summary(rec) {
-  if (rec.status === "filed") return (rec.filed || []).map((f) => `${f.kindLabel || f.kind} ${f.docNo || ""}`.trim()).join(", ");
-  return rec.reason || "";
-}

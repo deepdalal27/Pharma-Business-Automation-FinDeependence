@@ -84,59 +84,92 @@ function ghClient(repo, token, branch, fetchImpl = fetch) {
 
 /* ---------------- main ---------------- */
 
+export const friendlyError = (e) => {
+  const msg = String(e?.responseText || e?.response || e?.message || e);
+  return /auth|login|credential|invalid|LOGIN/i.test(msg) ? "the mailbox refused the login — check INBOX_EMAIL and INBOX_APP_PASSWORD (use an app password, not the normal password)" : msg.slice(0, 300);
+};
+
 export async function run(env = process.env, deps = {}) {
   const email = (env.INBOX_EMAIL || "").trim(), pass = (env.INBOX_APP_PASSWORD || "").replace(/\s+/g, ""), team = env.WORKSPACE_PASSPHRASE || "";
-  if (!email || !pass || !team) { console.log("Inbox reading is not set up (add the INBOX_EMAIL, INBOX_APP_PASSWORD and WORKSPACE_PASSPHRASE secrets). Nothing to do."); return { skipped: true }; }
+  const manual = env.GITHUB_EVENT_NAME === "workflow_dispatch";
   const branch = env.DATA_BRANCH || "workspace-data";
-  const gh = deps.gh || ghClient(env.GITHUB_REPOSITORY, env.GITHUB_TOKEN, branch);
-  if (!(await gh.branchExists())) { console.log(`The ${branch} branch does not exist yet — connect Team sharing in the app first.`); return { skipped: true }; }
+  const gh = deps.gh || (env.GITHUB_TOKEN && env.GITHUB_REPOSITORY ? ghClient(env.GITHUB_REPOSITORY, env.GITHUB_TOKEN, branch) : null);
+  const branchOk = gh ? await gh.branchExists() : false;
+  const stFile = branchOk ? await gh.get("inbox/state.json") : null;
+  const st = stFile ? JSON.parse(stFile.text) : { accounts: {} };
+  st.accounts = st.accounts || {};
+  let stSha = stFile?.sha;
+  // the state file tells the app how the Yahoo connection is doing; it is only rewritten when something changed
+  const save = async (why) => { await gh.put("inbox/state.json", JSON.stringify(st, null, 1), why, stSha); stSha = (await gh.get("inbox/state.json"))?.sha; };
+  const setStatus = async (status, message = "") => {
+    if (!branchOk || (st.status === status && (st.message || "") === message)) return;
+    Object.assign(st, { status, message, statusAt: new Date().toISOString() });
+    await save("Inbox: status");
+  };
+
+  const missing = [!email && "INBOX_EMAIL", !pass && "INBOX_APP_PASSWORD", !team && "WORKSPACE_PASSPHRASE"].filter(Boolean);
+  if (missing.length) {
+    const msg = `Yahoo reading is not set up yet — add these repository secrets: ${missing.join(", ")}.`;
+    console.log(msg);
+    await setStatus("missing-secrets", missing.join(", "));
+    if (manual) throw new Error(msg);
+    return { skipped: true };
+  }
+  if (!branchOk) {
+    const msg = `The ${branch} branch does not exist yet — switch on Team sharing in the app (Settings) first.`;
+    console.log(msg);
+    if (manual) throw new Error(msg);
+    return { skipped: true };
+  }
 
   const { ImapFlow } = deps.ImapFlow ? { ImapFlow: deps.ImapFlow } : await import("imapflow");
   const { simpleParser } = deps.simpleParser ? { simpleParser: deps.simpleParser } : await import("mailparser");
   const tag = await accountTag(email);
   const via = /yahoo|ymail|rocketmail/i.test(email) ? "yahoo" : "imap";
-  const stFile = await gh.get("inbox/state.json");
-  const st = stFile ? JSON.parse(stFile.text) : { accounts: {} };
-  st.accounts = st.accounts || {};
   const prev = st.accounts[tag];
 
   const host = imapHost(email, env.INBOX_IMAP_HOST);
   const client = new ImapFlow({ host, port: Number(env.INBOX_IMAP_PORT) || 993, secure: true, auth: { user: email, pass }, logger: false, ...(deps.imapOptions || {}) });
-  await client.connect();
   let saved = 0, scanned = 0, more = false, uidValidity, lastUid = prev?.lastUid || 0;
   try {
-    const lock = await client.getMailboxLock("INBOX");
+    await client.connect();
     try {
-      uidValidity = String(client.mailbox.uidValidity);
-      const days = Math.min(Math.max(Number(env.INBOX_DAYS) || 7, 1), 60);
-      const fresh = !prev || String(prev.uidValidity) !== uidValidity;
-      const all = fresh
-        ? await client.search({ since: new Date(Date.now() - days * 86400000) }, { uid: true })
-        : await client.search({ uid: `${(prev.lastUid || 0) + 1}:*` }, { uid: true });
-      const pick = pickUids(all || [], prev, uidValidity);
-      more = pick.more;
-      if (pick.fresh) lastUid = 0;
-      for (const uid of pick.uids) {
-        scanned++;
-        const msg = await client.fetchOne(String(uid), { source: true }, { uid: true }); // BODY.PEEK: stays unread
-        if (msg && msg.source) {
-          const parsed = await simpleParser(msg.source);
-          const item = toItem(parsed, { id: `${via === "yahoo" ? "y" : "i"}-${tag}-${uidValidity}-${uid}`, via, account: email });
-          if (item) {
-            await gh.put(`inbox/${item.id}.enc.json`, await encrypt(item, team), "Inbox: new email");
-            saved++;
+      const lock = await client.getMailboxLock("INBOX");
+      try {
+        uidValidity = String(client.mailbox.uidValidity);
+        const days = Math.min(Math.max(Number(env.INBOX_DAYS) || 7, 1), 60);
+        const fresh = !prev || String(prev.uidValidity) !== uidValidity;
+        const all = fresh
+          ? await client.search({ since: new Date(Date.now() - days * 86400000) }, { uid: true })
+          : await client.search({ uid: `${(prev.lastUid || 0) + 1}:*` }, { uid: true });
+        const pick = pickUids(all || [], prev, uidValidity);
+        more = pick.more;
+        if (pick.fresh) lastUid = 0;
+        for (const uid of pick.uids) {
+          scanned++;
+          const msg = await client.fetchOne(String(uid), { source: true }, { uid: true }); // BODY.PEEK: stays unread
+          if (msg && msg.source) {
+            const parsed = await simpleParser(msg.source);
+            const item = toItem(parsed, { id: `${via === "yahoo" ? "y" : "i"}-${tag}-${uidValidity}-${uid}`, via, account: email });
+            if (item) {
+              await gh.put(`inbox/${item.id}.enc.json`, await encrypt(item, team), "Inbox: new email");
+              saved++;
+            }
           }
+          lastUid = Math.max(lastUid, uid);
         }
-        lastUid = Math.max(lastUid, uid);
-      }
-    } finally { lock.release(); }
-  } finally { await client.logout().catch(() => {}); }
+      } finally { lock.release(); }
+    } finally { await client.logout().catch(() => {}); }
+  } catch (e) {
+    await setStatus("error", friendlyError(e)).catch(() => {});
+    throw e;
+  }
 
-  // the state file is only rewritten when something moved on, so quiet runs leave no commit behind
-  if (!prev || prev.lastUid !== lastUid || String(prev.uidValidity) !== uidValidity) {
+  if (!prev || prev.lastUid !== lastUid || String(prev.uidValidity) !== uidValidity || st.status !== "ok") {
     st.accounts[tag] = { via, uidValidity, lastUid, lastRun: new Date().toISOString(), lastSaved: saved };
     st.lastRun = new Date().toISOString();
-    await gh.put("inbox/state.json", JSON.stringify(st, null, 1), "Inbox: checked", stFile?.sha);
+    Object.assign(st, { status: "ok", message: "", statusAt: new Date().toISOString() });
+    await save("Inbox: checked");
   }
   console.log(`Checked ${scanned} new email(s); ${saved} passed on to the app${more ? " — more next run" : ""}.`);
   return { scanned, saved, more };
@@ -144,8 +177,7 @@ export async function run(env = process.env, deps = {}) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   run().catch((e) => {
-    const msg = String(e?.responseText || e?.message || e);
-    console.error("Inbox reading failed:", /auth|login|credential|invalid/i.test(msg) ? "the mailbox refused the login — check INBOX_EMAIL and INBOX_APP_PASSWORD (use an app password, not the normal password)" : msg);
+    console.error("Inbox reading failed:", friendlyError(e));
     process.exit(1);
   });
 }
