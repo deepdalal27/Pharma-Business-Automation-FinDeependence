@@ -137,7 +137,7 @@ function viewDash() {
     <a class="tile ${ost.overdue ? "crit" : "info"}" href="#/outstanding"><div class="lbl">Outstanding to receive</div><div class="v">${compact(ost.total)}</div>${ost.overdue ? `<div class="muted" style="font-size:12px">${compact(ost.overdue)} overdue</div>` : ""}</a>
   </div>
   ${myTurn.length ? `<div class="banner warn"><h3>Your turn, ${esc(device.me)}: ${myTurn.length} check(s) waiting for you</h3><ul>${myTurn.map((a) => `<li><a href="${a.href}">${esc(a.title)}</a></li>`).join("")}</ul></div>` : ""}
-  ${toReview().length || inboxList().some((r) => r.status === "filed" && Date.now() - r.createdAt < 2 * 86400000) ? inboxPanel({ max: 5, title: "Arrived by email" }) : ""}
+  ${toReview().length || inboxList().some((r) => r.status === "filed" && Date.now() - r.createdAt < 2 * 86400000) ? inboxPanel({ compact: true }) : ""}
   ${odParties.length ? `<div class="panel"><div class="panel-head"><div><h3>Payments overdue</h3><div class="sub">Largest overdue amounts first</div></div><a class="small" href="#/outstanding">All outstanding ›</a></div>
     <div class="alerts">${odParties.map((p) => `<a class="alert crit" href="#/party/${encodeURIComponent(p.key)}" style="text-decoration:none;color:inherit"><span class="pill crit">${p.maxOverdue} days</span>
       <div class="grow"><div class="t">${esc(p.name)} — ${money(p.overdue)} overdue</div><div class="s">${p.bills.length} invoice(s) · total ${money(p.total)} · last reminder ${p.lastReminder ? when(p.lastReminder) : "never"}</div></div>
@@ -887,15 +887,16 @@ const yahooReadable = () => mailIn().yahoo && syncConfigured();
 const inboxList = () => Object.values(state.inbox || {}).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 const toReview = () => inboxList().filter((r) => r.status === "review");
 const filedRef = (d, doc) => ({ dealId: d.id, kind: doc.kind, kindLabel: KINDS[doc.kind].label, docNo: doc.docNo || "", party: dealName(d) });
-const mailStatus = { busy: false, at: 0, msg: "", yahooState: null };
+const mailStatus = { busy: false, at: 0, msg: "", yahooState: null, err: {} };
 const viaLabel = (v) => ({ gmail: "Gmail", yahoo: "Yahoo", imap: "Email" }[v] || "Email");
 
 /** Fetch new emails from both inboxes and file what they contain. */
 async function checkMail({ manual = false, again = false } = {}) {
   if (mailStatus.busy) return;
-  if (!gmailReadable() && !yahooReadable()) { if (manual) toast("Set up reading mail first (Settings → Read RFQs & POs from email)", "crit"); return; }
-  mailStatus.busy = true; mailStatus.msg = "Checking mail…"; paintMailStatus();
-  const tally = { new: 0, filed: 0, review: 0, ignored: 0 }, errs = [];
+  if (!gmailReadable() && !yahooReadable()) { if (manual) toast("Connect Gmail or Yahoo first (Settings → Read RFQs & POs from email)", "crit"); return; }
+  mailStatus.busy = true; paintMailStatus();
+  const tally = { new: 0, filed: 0, review: 0, ignored: 0 };
+  mailStatus.err = {};
   try {
     if (gmailReadable()) {
       try {
@@ -904,99 +905,250 @@ async function checkMail({ manual = false, again = false } = {}) {
           for (const msg of r.messages || []) await takeMail(msg, tally);
           if (!r.more) break;
         }
-      } catch (e) { errs.push("Gmail: " + e.message); }
+        mailStatus.gmailAt = Date.now();
+      } catch (e) { mailStatus.err.gmail = e.message; }
     }
     if (yahooReadable()) {
       try {
         const { files, state: st } = await listInboxFiles();
-        mailStatus.yahooState = st;
+        mailStatus.yahooState = st || { status: "never" }; mailStatus.yahooAt = Date.now();
         for (const f of files) {
           const id = f.name.replace(/\.enc\.json$/, "");
           if (!state.inbox[id]) await takeMail(await readInboxFile(f), tally);
           await deleteInboxFile(f);
         }
-      } catch (e) { errs.push("Yahoo: " + e.message); }
+      } catch (e) { mailStatus.err.yahoo = e.message; }
     }
   } finally {
     mailStatus.busy = false; mailStatus.at = Date.now();
-    mailStatus.msg = errs.length ? errs.join(" · ") : tally.new ? `${tally.new} new email(s): ${tally.filed} filed, ${tally.review} to check, ${tally.ignored} not an RFQ / PO` : "No new RFQ or PO emails";
+    const errs = Object.entries(mailStatus.err).map(([k, v]) => `${k === "gmail" ? "Gmail" : "Yahoo"}: ${v}`);
+    const parts = [tally.filed && `${tally.filed} added`, tally.review && `${tally.review} waiting for you`, tally.ignored && `${tally.ignored} not orders`].filter(Boolean);
+    mailStatus.msg = tally.new ? `${tally.new} new email${tally.new > 1 ? "s" : ""}: ${parts.join(", ")}` : "No new emails";
     if (tally.new) persist();
     if (errs.length && manual) toast(errs.join(" · "), "crit");
     else if (tally.filed || tally.review || manual) toast(mailStatus.msg, tally.review ? "" : "ok");
-    if (!tally.new) { paintMailStatus(); renderHeader((location.hash.split("/")[1] || "dash").split("?")[0]); }
+    if (!tally.new) render();
   }
 }
 
-/** One email → read its attachments and body, then file it, queue it for review, or set it aside. */
+// What an email holds, fixed up for a customer email: the customer is a company (not the sender's name or address).
+function prepMailDocs(docs, rec, mailText = "") {
+  const company = rec.company || IN.companyFromMail({ from: rec.from, text: mailText });
+  return docs.map((r) => {
+    const doc = { ...IN.trimDoc(r.doc, 40000) };
+    if (IN.notACompany(doc.party, rec.from)) doc.party = company;
+    if (!doc.contact && rec.person) doc.contact = rec.person;
+    doc.source = { type: "email", name: `${r.source?.name && r.source.name !== rec.subject ? r.source.name + " · " : ""}email from ${rec.fromEmail || "unknown"} (${viaLabel(rec.via)})`, mailId: rec.id };
+    return { key: uid(), doc, warnings: r.warnings || [], dealId: guessDeal(doc), mailId: rec.id, fromEmail: rec.fromEmail };
+  });
+}
+const clashOf = (prep) => prep.find((p) => { const cur = p.dealId !== "new" && state.deals[p.dealId]?.docs?.[p.doc.kind]; return cur && normText(cur.docNo || "") !== normText(p.doc.docNo || ""); });
+function fileMailPrep(rec, prep) {
+  rec.filed = prep.map((p) => {
+    const isNew = p.dealId === "new" || !state.deals[p.dealId];
+    const d = fileDoc(p);
+    return { ...filedRef(d, p.doc), isNew };
+  });
+  rec.briefs = prep.map((p) => IN.brief(p.doc));
+  Object.assign(rec, { status: "filed", docs: undefined, updatedAt: Date.now() });
+  persistDevice();
+}
+
+/** One email → read its attachments and body, then add it, ask about it, or set it aside. */
 async function takeMail(msg, tally) {
   if (!msg || !msg.id || state.inbox[msg.id]) return;
   const sender = IN.parseAddress(msg.from);
   let results = [];
   try { results = await readMail(msg, undefined, () => {}); } catch (e) { console.warn(e); }
-  const dec = IN.decide(results);
+  const names = (msg.attachments || []).map((a) => a.name).join(" ");
+  const dec = IN.decide(results, { subject: msg.subject, text: msg.text, names });
   const rec = {
-    id: msg.id, via: msg.via || "imap", account: msg.account || "", from: msg.from || "", fromEmail: sender.email, subject: msg.subject || "(no subject)",
-    date: msg.date || "", attachments: (msg.attachments || []).map((a) => a.name), status: dec.status === "file" ? "filed" : dec.status === "ignore" ? "ignored" : "review",
-    reason: dec.reason, createdAt: Date.now(), updatedAt: Date.now(),
+    id: msg.id, v: 2, via: msg.via || "imap", account: msg.account || "", from: msg.from || "", fromEmail: sender.email, person: sender.name,
+    company: IN.companyFromMail({ from: msg.from, text: msg.text }), subject: msg.subject || "(no subject)", date: msg.date || "",
+    attachments: (msg.attachments || []).map((a) => a.name), status: dec.status === "file" ? "filed" : dec.status === "ignore" ? "ignored" : "review",
+    reason: dec.status === "ignore" ? (dec.reason.startsWith("Not about") ? "not-order" : "nothing") : dec.reason, guess: dec.guess, createdAt: Date.now(), updatedAt: Date.now(),
   };
-  const prep = dec.docs.map((r) => {
-    const doc = { ...IN.trimDoc(r.doc, 40000), source: { type: "email", name: `${r.source?.name && r.source.name !== msg.subject ? r.source.name + " · " : ""}email from ${sender.email || "unknown"} (${viaLabel(rec.via)})`, mailId: msg.id } };
-    return { key: uid(), doc, warnings: r.warnings || [], dealId: guessDeal(doc), mailId: msg.id, fromEmail: sender.email };
-  });
+  const prep = prepMailDocs(dec.docs, rec, msg.text);
+  rec.briefs = prep.map((p) => IN.brief(p.doc));
   if (rec.status === "filed") {
-    // never let an email silently replace a different RFQ / PO already in a deal
-    const clash = prep.find((p) => { const cur = p.dealId !== "new" && state.deals[p.dealId]?.docs?.[p.doc.kind]; return cur && normText(cur.docNo || "") !== normText(p.doc.docNo || ""); });
-    if (!mailIn().autoFile || clash) { rec.status = "review"; rec.reason = clash ? `This deal already has a ${KINDS[clash.doc.kind].label} — please confirm` : "Waiting for you to confirm (automatic filing is off)"; }
+    // an email never silently replaces a different RFQ / PO already in a deal
+    const clash = clashOf(prep);
+    if (!mailIn().autoFile || clash) { rec.status = "review"; rec.reason = clash ? "clash" : "manual"; }
   }
   if (rec.status === "filed") {
-    rec.filed = prep.map((p) => {
-      const d = fileDoc(p);
-      notify(p.doc.kind === "rfq" ? "New RFQ by email" : "New PO by email", `${dealName(d)} · ${p.doc.items.length} item(s)`);
-      return filedRef(d, p.doc);
-    });
-    persistDevice();
+    fileMailPrep(rec, prep);
+    for (const f of rec.filed) notify(f.kind === "rfq" ? "New RFQ by email" : "New PO by email", `${f.party} · ${prep.find((p) => p.doc.kind === f.kind)?.doc.items.length || 0} product(s)`);
   } else if (rec.status === "review") rec.docs = prep.map(({ doc, warnings, dealId, fromEmail }) => ({ doc, warnings, dealId, fromEmail }));
   state.inbox[rec.id] = rec;
   tally.new++; tally[rec.status === "filed" ? "filed" : rec.status === "review" ? "review" : "ignored"]++;
 }
 
-function reviewMail(id) {
+/** "Add as RFQ" / "Add as PO" on a waiting email. */
+function fileMailAs(id, kind) {
+  const rec = state.inbox[id];
+  if (!rec?.docs?.length) return;
+  const docs = rec.docs.map((x) => ({ doc: { ...JSON.parse(JSON.stringify(x.doc)), kind, detectedKind: kind }, warnings: x.warnings }));
+  const prep = prepMailDocs(docs, rec);
+  if (clashOf(prep)) { toast(`${prep[0].doc.party}'s deal already has a different ${KINDS[kind].label} — check the details before saving`, "crit"); reviewMail(id, kind); return; }
+  rec.by = device.me || "";
+  fileMailPrep(rec, prep);
+  persist();
+  const f = rec.filed[0];
+  toast(`${KINDS[kind].label} from ${f.party} added${f.isNew ? " as a new deal" : ""}`, "ok");
+}
+
+function reviewMail(id, kind) {
   const rec = state.inbox[id];
   if (!rec?.docs?.length) return;
   pending = pending.filter((p) => p.mailId !== id);
-  for (const x of rec.docs) pending.push({ key: uid(), doc: JSON.parse(JSON.stringify(x.doc)), warnings: [rec.reason, ...(x.warnings || [])].filter(Boolean), dealId: x.dealId && (x.dealId === "new" || state.deals[x.dealId]) ? x.dealId : guessDeal(x.doc), mailId: id, fromEmail: x.fromEmail || rec.fromEmail });
+  const docs = rec.docs.map((x) => ({ doc: { ...JSON.parse(JSON.stringify(x.doc)), ...(kind || rec.guess ? { kind: kind || rec.guess } : {}) }, warnings: x.warnings }));
+  for (const p of prepMailDocs(docs, rec)) pending.push({ ...p, warnings: [whyText(rec), ...p.warnings].filter(Boolean) });
   if (location.hash !== "#/add") location.hash = "#/add"; else render();
   setTimeout(() => $("#pending")?.scrollIntoView({ behavior: "smooth" }), 80);
 }
 
-function inboxRows(list) {
-  return list.map((r) => `<tr><td><span class="pill ${r.status === "filed" ? "ok" : r.status === "review" ? "warn" : ""}">${{ filed: "Filed", review: "Check", ignored: "Skipped" }[r.status]}</span></td>
-    <td><b>${esc(r.subject)}</b><div class="muted" style="font-size:12px">${esc(IN.parseAddress(r.from).name || r.fromEmail)} · ${esc(r.fromEmail)} · ${viaLabel(r.via)}${r.attachments?.length ? " · 📎 " + esc(r.attachments.join(", ")) : ""}</div></td>
-    <td>${r.status === "filed" ? (r.filed || []).map((f) => `<a href="#/deal/${f.dealId}">${esc(f.kindLabel)} ${esc(f.docNo)} → ${esc(f.party)}</a>`).join("<br>") : `<span class="muted">${esc(r.reason || "")}</span>`}</td>
-    <td class="muted" style="white-space:nowrap">${r.date ? when(Date.parse(r.date)) : when(r.createdAt)}</td>
-    <td style="white-space:nowrap">${r.status === "review" ? `<button class="small primary" data-act="mailreview" data-id="${esc(r.id)}">Check &amp; file</button> <button class="small ghost" data-act="mailignore" data-id="${esc(r.id)}">Skip</button>` : ""}</td></tr>`).join("");
+// Records read before the inbox was redesigned: company names, plain reasons, statements set aside.
+function upgradeInbox() {
+  let changed = false;
+  for (const rec of Object.values(state.inbox || {})) {
+    if (rec.v >= 2) continue;
+    changed = true;
+    rec.person = IN.parseAddress(rec.from).name;
+    rec.company = IN.companyFromMail({ from: rec.from });
+    const names = (rec.attachments || []).join(" ");
+    if (rec.status === "review" && rec.docs?.length) {
+      const dec = IN.decide(rec.docs.map((x) => ({ doc: x.doc, warnings: x.warnings })), { subject: rec.subject, names });
+      if (dec.status === "ignore") Object.assign(rec, { status: "ignored", reason: "not-order", docs: undefined });
+      else {
+        rec.guess = dec.guess; rec.reason = dec.status === "file" ? "unsure" : dec.reason;
+        rec.docs = rec.docs.map((x) => ({ ...x, doc: { ...x.doc, party: IN.notACompany(x.doc.party, rec.from) ? rec.company : x.doc.party } }));
+        rec.briefs = rec.docs.map((x) => IN.brief(x.doc));
+      }
+    } else if (rec.status === "review") Object.assign(rec, { status: "ignored", reason: "nothing" });
+    if (rec.status === "filed") {
+      for (const f of rec.filed || []) {
+        const d = state.deals[f.dealId];
+        if (!d) continue;
+        if (!d.customer || IN.notACompany(d.customer, rec.from)) { d.customer = rec.company; touch(d); }
+        const doc = d.docs?.[f.kind];
+        if (doc && IN.notACompany(doc.party, rec.from)) { doc.party = rec.company; touch(d); }
+        f.party = dealName(d);
+      }
+      rec.briefs = (rec.filed || []).map((f) => state.deals[f.dealId]?.docs?.[f.kind]).filter(Boolean).map(IN.brief);
+    }
+    if (rec.status === "ignored" && !["not-order", "nothing", "skipped"].includes(rec.reason)) rec.reason = /^Skipped/.test(rec.reason || "") ? "skipped" : "not-order";
+    rec.v = 2; rec.updatedAt = Date.now();
+  }
+  if (changed) persist();
 }
-function inboxPanel({ max = 8, title = "From your email" } = {}) {
-  const on = gmailReadable() || yahooReadable();
-  const list = inboxList().filter((r) => r.status !== "ignored").slice(0, max), rev = toReview().length;
-  const skipped = inboxList().filter((r) => r.status === "ignored").length;
-  return `<div class="panel" id="inboxpanel"><div class="panel-head"><div><h3>${title}${rev ? ` <span class="pill warn">${rev} to check</span>` : ""}</h3>
-    <div class="sub" id="mailstatus">${mailStatusText(on)}</div></div>
-    <div class="row">${on ? `<button class="small${rev ? "" : " primary"}" data-act="mailcheck">Check mail now</button>` : `<a class="small" href="#/settings" onclick="setTimeout(()=>document.getElementById('mailinsetup')?.scrollIntoView(),60)">Set up reading mail</a>`}</div></div>
-    ${list.length ? `<div class="tbl-wrap"><table><thead><tr><th></th><th>Email</th><th>Result</th><th>Received</th><th></th></tr></thead><tbody>${inboxRows(list)}</tbody></table></div>`
-      : `<div class="muted" style="font-size:13px">${on ? "RFQs and purchase orders that arrive in your mailbox appear here and are filed to the right deal automatically." : "The app can read RFQs and POs straight from your Gmail and Yahoo mailboxes — free. Set it up once in Settings."}</div>`}
-    ${skipped ? `<div class="muted" style="font-size:12px;margin-top:6px">${skipped} other email(s) were looked at and skipped (no RFQ / PO inside). <a href="#/settings" onclick="setTimeout(()=>document.getElementById('mailinsetup')?.scrollIntoView(),60)">See all</a></div>` : ""}</div>`;
-}
-function mailStatusText(on = gmailReadable() || yahooReadable()) {
-  if (!on) return "Not connected to a mailbox yet";
-  if (mailStatus.busy) return "Checking mail…";
-  const parts = [gmailReadable() ? "Gmail" : "", yahooReadable() ? "Yahoo (via GitHub, every 15 min)" : ""].filter(Boolean).join(" + ");
-  return `Reading ${parts}${mailStatus.at ? ` · last check ${when(mailStatus.at)}: ${esc(mailStatus.msg)}` : ""}`;
-}
-function paintMailStatus() { const el = $("#mailstatus"); if (el) el.innerHTML = mailStatusText(); }
 
+/* ----- how the inbox looks ----- */
+const qtyText = (i) => i.qty != null ? `${fmtNum(i.qty, 3)}${i.unit ? " " + esc(i.unit) : ""}` : "";
+function productsLine(b) {
+  if (!b || !b.count) return "";
+  const first = b.items[0];
+  return `<b>${esc(first.name)}</b>${first.qty != null ? ` <span class="muted">(${qtyText(first)})</span>` : ""}${b.count > 1 ? ` and ${b.count - 1} more product${b.count > 2 ? "s" : ""}` : ""}`;
+}
+function whyText(r) {
+  const k = r.guess === "po" ? "a purchase order" : "an RFQ (a customer asking for prices)";
+  return {
+    unsure: `This looks like ${k}. Please confirm before it is added.`,
+    "no-items": `The product list could not be read automatically${r.guess ? ` — it looks like ${k}` : ""}. Use “Review details” to type the products in, or ignore it if it is not an order.`,
+    unclear: "Products were found, but it is not clear whether the customer is asking for a price (RFQ) or placing an order (PO).",
+    clash: "This customer's deal already has a different document of this type. Please review before adding, so nothing is overwritten.",
+    manual: "Automatic adding is switched off — please confirm.",
+  }[r.reason] || r.reason || "Please confirm what this email is.";
+}
+const receivedText = (r) => r.date ? when(Date.parse(r.date)) : when(r.createdAt);
+const openMailLink = (r) => r.via === "gmail" && /^g-/.test(r.id)
+  ? `<a class="small" href="https://mail.google.com/mail/?authuser=${encodeURIComponent(r.account || "")}#all/${encodeURIComponent(r.id.slice(2))}" target="_blank" rel="noopener">Open in Gmail ↗</a>`
+  : r.via === "yahoo" ? `<a class="small" href="https://mail.yahoo.com/" target="_blank" rel="noopener">Open Yahoo Mail ↗</a>` : "";
+const whoHtml = (r) => `<b class="mwho">${esc(r.company || r.fromEmail)}</b><span class="muted mfrom">${esc([r.person && r.person !== r.company ? r.person : "", r.fromEmail].filter(Boolean).join(" · "))}</span>`;
+
+function decisionCard(r) {
+  const b = (r.briefs || [])[0], g = r.guess;
+  const items = (r.briefs || []).flatMap((x) => x.items).slice(0, 5), more = (r.briefs || []).reduce((n, x) => n + x.count, 0) - items.length;
+  return `<article class="mcard">
+    <div class="mcard-top"><span class="ktag ${g || "q"}">${g === "rfq" ? "Probably an RFQ" : g === "po" ? "Probably a PO" : "RFQ or PO?"}</span><span class="muted">Received ${receivedText(r)} · ${viaLabel(r.via)}</span></div>
+    <div class="mcard-who">${whoHtml(r)}</div>
+    <div class="mcard-subj">“${esc(r.subject)}”${r.attachments?.length ? `<span class="muted"> · 📎 ${esc(r.attachments.join(", "))}</span>` : ""}</div>
+    ${items.length ? `<div class="mcard-items"><div class="lbl">Products in the email</div>${items.map((i) => `<div class="it"><span>${esc(i.name)}</span><b>${qtyText(i) || '<span class="muted">qty not given</span>'}</b></div>`).join("")}${more > 0 ? `<div class="muted" style="font-size:12px">+ ${more} more</div>` : ""}</div>` : `<div class="mcard-items empty">No product list could be read from this email.</div>`}
+    <div class="mcard-why">${esc(whyText(r))}</div>
+    <div class="mcard-act">
+      <button class="${g !== "po" ? "primary" : ""}" data-act="mailas" data-kind="rfq" data-id="${esc(r.id)}">Add as RFQ</button>
+      <button class="${g === "po" ? "primary" : ""}" data-act="mailas" data-kind="po" data-id="${esc(r.id)}">Add as PO</button>
+      <button class="ghost" data-act="mailreview" data-id="${esc(r.id)}">Review details</button>
+      <button class="ghost" data-act="mailignore" data-id="${esc(r.id)}">Not an order</button>
+      ${openMailLink(r)}
+    </div></article>`;
+}
+function addedRow(r) {
+  const f = (r.filed || [])[0] || {}, b = (r.briefs || [])[0];
+  const isPo = f.kind === "po";
+  const line = isPo ? `<b>${esc(f.party)}</b> sent a purchase order${f.docNo ? ` <span class="num">${esc(f.docNo)}</span>` : ""}${b?.count ? ` for ${productsLine(b)}` : ""}`
+    : `<b>${esc(f.party)}</b> asked for a price${b?.count ? ` for ${productsLine(b)}` : ""}`;
+  return `<a class="mrow" href="#/deal/${esc(f.dealId)}"><span class="ktag ${isPo ? "po" : "rfq"}">${isPo ? "PO" : "RFQ"}</span>
+    <div class="grow"><div>${line}</div><div class="muted mrow-sub">“${esc(r.subject)}” · ${esc(r.person || r.fromEmail)} · ${receivedText(r)} · ${f.isNew === false ? "added to the existing deal" : "new deal opened"}${"by" in r ? ` · added by ${esc(r.by || "you")}` : " · added automatically"}</div></div>
+    <span class="mrow-go">Open deal ›</span></a>`;
+}
+function connChips() {
+  const g = gmailConn(), y = yahooConn();
+  const chip = (name, c) => `<span class="conn ${c.cls}" title="${esc(c.tip || "")}"><i></i><b>${name}</b> ${esc(c.text)}${c.fix ? ` · <a href="#/settings" onclick="setTimeout(()=>document.getElementById('mailinsetup')?.scrollIntoView(),60)">${esc(c.fix)}</a>` : ""}</span>`;
+  return chip("Gmail", g) + chip("Yahoo", y);
+}
+function gmailConn() {
+  const m = mailCfg();
+  if (!m.url) return { cls: "off", text: "not connected", fix: "Connect" };
+  if ((m.version || 0) < SCRIPT_VERSION) return { cls: "warn", text: "script needs an update", fix: "How" };
+  if (!mailIn().gmail) return { cls: "off", text: "switched off", fix: "Turn on" };
+  if (mailStatus.err?.gmail) return { cls: "crit", text: "problem", tip: mailStatus.err.gmail, fix: "Details" };
+  return { cls: "on", text: mailStatus.busy ? "checking…" : mailStatus.gmailAt ? `connected · checked ${when(mailStatus.gmailAt)}` : "connected" };
+}
+function yahooConn() {
+  if (!mailIn().yahoo) return { cls: "off", text: "switched off", fix: "Turn on" };
+  if (!syncConfigured()) return { cls: "off", text: "not connected — needs Team sharing", fix: "Set up" };
+  if (mailStatus.err?.yahoo) return { cls: "crit", text: "problem", tip: mailStatus.err.yahoo, fix: "Details" };
+  const st = mailStatus.yahooState;
+  if (!st) return { cls: "warn", text: mailStatus.busy ? "checking…" : "status not known yet" };
+  if (st.status === "missing-secrets" || st.status === "never") return { cls: "off", text: "not connected — GitHub secrets not added", fix: "Set up" };
+  if (st.status === "error") return { cls: "crit", text: "login failed", tip: st.message, fix: "Details" };
+  if (Object.keys(st.accounts || {}).length) return { cls: "on", text: `connected${st.lastRun ? ` · new mail ${when(Date.parse(st.lastRun))}` : ""}` };
+  return { cls: "warn", text: "waiting for the first GitHub run", fix: "Details" };
+}
+
+function inboxPanel({ compact = false } = {}) {
+  const all = inboxList();
+  const waiting = all.filter((r) => r.status === "review");
+  const added = all.filter((r) => r.status === "filed" && (!compact || Date.now() - (r.updatedAt || r.createdAt) < 3 * 86400000));
+  const ignored = all.filter((r) => r.status === "ignored");
+  const nR = added.filter((r) => r.filed?.[0]?.kind === "rfq").length, nP = added.filter((r) => r.filed?.[0]?.kind === "po").length;
+  const sum = [nR && `${nR} RFQ${nR > 1 ? "s" : ""}`, nP && `${nP} PO${nP > 1 ? "s" : ""}`].filter(Boolean).join(" and ");
+  const lines = [sum && `${sum} added`, waiting.length && `${waiting.length} waiting for your decision`, !compact && ignored.length && `${ignored.length} other email${ignored.length > 1 ? "s" : ""} ignored`].filter(Boolean);
+  return `<section class="panel mbox" id="inboxpanel">
+    <div class="mbox-head"><div><h3>Orders from your email</h3><div class="sub" id="mailstatus">${mailStatus.busy ? "Checking your mailboxes…" : lines.length ? lines.join(" · ") : "New RFQs and purchase orders from your mailboxes appear here."}</div></div>
+      <button class="small${waiting.length ? "" : " primary"}" data-act="mailcheck" ${mailStatus.busy ? "disabled" : ""}>${mailStatus.busy ? "Checking…" : "Check mail now"}</button></div>
+    <div class="conns">${connChips()}</div>
+    ${waiting.length ? `<h4 class="msec">Waiting for your decision <span class="cnt">${waiting.length}</span></h4><div class="mcards">${waiting.map(decisionCard).join("")}</div>` : ""}
+    ${added.length ? `<h4 class="msec">Added to deals${compact ? " (last 3 days)" : ""} <span class="cnt ok">${added.length}</span></h4><div class="mrows">${added.slice(0, compact ? 5 : 30).map(addedRow).join("")}</div>${compact && added.length > 5 ? `<a class="small" href="#/add">See all ›</a>` : ""}` : ""}
+    ${!waiting.length && !added.length ? `<div class="empty" style="padding:18px">${gmailReadable() || yahooReadable() ? "No RFQs or purchase orders have arrived by email yet." : "Connect your Gmail / Yahoo once and RFQs and POs will come in by themselves."}</div>` : ""}
+    ${!compact && ignored.length ? `<details class="mignored"><summary>${ignored.length} email${ignored.length > 1 ? "s" : ""} ignored — not an RFQ or PO (statements, newsletters, other mail)</summary>
+      <div class="mrows">${ignored.slice(0, 60).map((r) => `<div class="mrow plain"><span class="ktag x">—</span><div class="grow"><div>${whoHtml(r)}</div><div class="muted mrow-sub">“${esc(r.subject)}” · ${receivedText(r)} · ${r.reason === "skipped" ? "you marked it “not an order”" : r.reason === "nothing" ? "nothing readable inside" : "not about an order or enquiry"}</div></div>${openMailLink(r)}</div>`).join("")}</div></details>` : ""}
+  </section>`;
+}
+function mailStatusText() { return mailStatus.busy ? "Checking your mailboxes…" : mailStatus.msg || ""; }
+function paintMailStatus() { const el = $("#mailstatus"); if (el && mailStatus.busy) el.textContent = mailStatusText(); const b = $("#inboxpanel [data-act=mailcheck]"); if (b) { b.disabled = mailStatus.busy; b.textContent = mailStatus.busy ? "Checking…" : "Check mail now"; } }
+
+// What exactly is missing for Yahoo, in one sentence.
+function yahooHelp() {
+  const st = mailStatus.yahooState;
+  const msg = !syncConfigured() ? "Yahoo is not connected because <b>Team sharing</b> (further down this page) is not switched on yet — do that first, then add the GitHub secrets below."
+    : st?.status === "missing-secrets" || st?.status === "never" || !st ? "Team sharing is on. Now add the three GitHub secrets (steps below) and run the GitHub job once."
+    : st.status === "error" ? `The GitHub job could not log in to Yahoo: <i>${esc(st.message || "")}</i>. Generate a new Yahoo app password and update the <code>INBOX_APP_PASSWORD</code> secret.`
+    : "Yahoo is connected. New RFQ / PO emails arrive within about 15 minutes.";
+  return `<p class="muted" style="margin:0 0 8px">${msg}</p>`;
+}
 function mailInPanel() {
-  const mi = mailIn(), m = mailCfg(), ys = mailStatus.yahooState;
+  const mi = mailIn(), m = mailCfg();
   const gmailState = !m.url ? "First connect the Google script in “Email sending” above (same script, steps 1–4)."
     : (m.version || 0) < SCRIPT_VERSION ? "Your Google script is the older version that can only send. Press <b>Copy script code</b> above, paste it over the old code in script.google.com, save, then <b>Deploy → Manage deployments → ✎ Edit → Version: New version → Deploy</b>, and press <b>Connect &amp; test</b>."
     : `Ready — reads ${esc(m.account || "your Gmail")}. Emails handed to the app get the Gmail label “Order Desk”.`;
@@ -1011,7 +1163,8 @@ function mailInPanel() {
       <li>On GitHub open this repository → <b>Settings → Secrets and variables → Actions → New repository secret</b> and add three secrets: <code>INBOX_EMAIL</code> = the Yahoo address · <code>INBOX_APP_PASSWORD</code> = the app password · <code>WORKSPACE_PASSPHRASE</code> = your team passphrase (exactly as in Team sharing).</li>
       <li>Open the <b>Actions</b> tab → <b>Read mail inbox (Yahoo)</b> → <b>Run workflow</b> once to test. A green tick means the mailbox was read; after that it runs by itself.</li>
     </ol>
-    <p class="muted" style="margin:0 0 8px">Status: <b>${!syncConfigured() ? "connect Team sharing first" : ys?.lastRun ? `Yahoo inbox last brought in new mail ${when(Date.parse(ys.lastRun))}` : "waiting for the first run of the GitHub Action"}</b></p>
+    <div class="conns" style="margin:4px 0 10px">${connChips()}</div>
+    ${yahooHelp()}
     <div class="fields">
       <label class="field"><span class="lbl">Read Gmail</span><select id="mi-gmail"><option value="1" ${mi.gmail ? "selected" : ""}>On</option><option value="" ${!mi.gmail ? "selected" : ""}>Off</option></select></label>
       <label class="field"><span class="lbl">Pick up Yahoo emails</span><select id="mi-yahoo"><option value="1" ${mi.yahoo ? "selected" : ""}>On</option><option value="" ${!mi.yahoo ? "selected" : ""}>Off</option></select></label>
@@ -1019,7 +1172,7 @@ function mailInPanel() {
       <label class="field"><span class="lbl">File recognised RFQs / POs</span><select id="mi-autofile"><option value="1" ${mi.autoFile ? "selected" : ""}>Automatically</option><option value="" ${!mi.autoFile ? "selected" : ""}>Ask me first</option></select></label>
       <label class="field"><span class="lbl">On the first check, look back</span><select id="mi-days">${[3, 7, 15, 30].map((n) => `<option ${mi.days === n ? "selected" : ""} value="${n}">${n} days</option>`).join("")}</select></label></div>
     <div class="row"><button class="primary" data-act="mailinsave">Save</button><button data-act="mailcheck">Check mail now</button>${syncConfigured() ? `<button class="ghost" data-act="yahoorun">Run the Yahoo reader now</button>` : ""}<button class="ghost" data-act="mailagain">Re-read the last 30 days</button></div>
-    ${all.length ? `<details style="margin-top:10px"><summary>All emails looked at (${all.length})</summary><div class="tbl-wrap" style="margin-top:6px"><table><thead><tr><th></th><th>Email</th><th>Result</th><th>Received</th><th></th></tr></thead><tbody>${inboxRows(all.slice(0, 100))}</tbody></table></div></details>` : ""}
+    ${all.length ? `<p style="margin:10px 0 0"><a href="#/add">See every email the app has looked at (${all.length}) ›</a></p>` : ""}
     <p class="muted" style="font-size:12.5px">Free: Google Apps Script, Gmail and GitHub Actions on a public repository cost nothing. Emails are only read, never deleted or marked as read. The Yahoo app password is stored as a GitHub secret (never in the code); the emails on GitHub are encrypted with your team passphrase.</p></div>`;
 }
 
@@ -1085,7 +1238,8 @@ document.addEventListener("click", async (e) => {
     case "mailcheck": checkMail({ manual: true }); break;
     case "mailagain": if (confirm("Look through the last 30 days of Gmail again? Emails already in the app are not added twice.")) checkMail({ manual: true, again: true }); break;
     case "mailreview": reviewMail(b.dataset.id); break;
-    case "mailignore": { const r = state.inbox[b.dataset.id]; if (r) { Object.assign(r, { status: "ignored", reason: "Skipped by " + (device.me || "you"), docs: undefined, updatedAt: Date.now() }); pending = pending.filter((p) => p.mailId !== r.id); persist(); } break; }
+    case "mailas": fileMailAs(b.dataset.id, b.dataset.kind); break;
+    case "mailignore": { const r = state.inbox[b.dataset.id]; if (r) { Object.assign(r, { status: "ignored", reason: "skipped", by: device.me || "", docs: undefined, updatedAt: Date.now() }); pending = pending.filter((p) => p.mailId !== r.id); persist(); toast("Moved to “ignored” — it was not added", "ok"); } break; }
     case "mailinsave": saveMailIn({ gmail: !!$("#mi-gmail").value, yahoo: !!$("#mi-yahoo").value, auto: !!$("#mi-auto").value, autoFile: !!$("#mi-autofile").value, days: +$("#mi-days").value || 7 }); toast("Saved", "ok"); break;
     case "yahoorun": try { await runInboxAction(); toast("The Yahoo reader is starting — new emails show up in a minute or two", "ok"); setTimeout(() => checkMail(), 120000); } catch (err) { toast(err.message, "crit"); } break;
     case "mailnewsecret": if (confirm("Create a new secret key? You must copy the script code again and redeploy it.")) { saveMail({ secret: newSecret(), senders: [] }); toast("New key created — copy the script code again", "ok"); } break;
@@ -1384,6 +1538,7 @@ if (acceptInvite()) toast("Team workspace connected on this device. Pick your na
 if (!device.initialised) { for (const id of Object.keys(state.deals)) device.notified[id] = true; device.initialised = true; persistDevice(); }
 render();
 startAutoSync();
+upgradeInbox();
 // read the mailboxes shortly after opening (after the first team sync), then every 5 minutes while visible
 setTimeout(() => { if (mailIn().auto) checkMail(); }, 6000);
 setInterval(() => { if (mailIn().auto && document.visibilityState === "visible" && !draft) checkMail(); }, 5 * 60000);
